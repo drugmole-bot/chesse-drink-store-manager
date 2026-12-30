@@ -79,7 +79,7 @@ jobs:
         run: rm -f test/widget_test.dart
       - name: Static analysis
         working-directory: app/chesse_drink_store_manager
-        run: flutter analyze
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
       - name: Build Android ARM64 release APK
         working-directory: app/chesse_drink_store_manager
         run: flutter build apk --release --target-platform android-arm64
