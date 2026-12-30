@@ -10,6 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
+import 'package:share_plus/share_plus.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -260,27 +261,21 @@ class StoreDb {
   Future<Map<String,double>> financialReport({DateTime? from,DateTime? to}) async {
     final start=from==null?null:DateFormat('yyyy-MM-dd').format(from);
     final end=to==null?null:DateFormat('yyyy-MM-dd').format(to.add(const Duration(days:1)));
-    final dateClauses=<String>[];
-    final dateArgs=<Object?>[];
+    final dateClauses=<String>[];final dateArgs=<Object?>[];
     if(start!=null){dateClauses.add('substr(created_at,1,10) >= ?');dateArgs.add(start);}
     if(end!=null){dateClauses.add('substr(created_at,1,10) < ?');dateArgs.add(end);}
     final where=[...dateClauses,'status != ?'].join(' AND ');
     final args=[...dateArgs,'reversed'];
     final sales=await db.rawQuery('SELECT COALESCE(SUM(total),0) total,COALESCE(SUM(paid),0) paid,COALESCE(SUM(balance),0) debt,COUNT(*) count FROM sales WHERE $where',args);
-    final costDateClauses=<String>[];
-    if(start!=null){costDateClauses.add('substr(s.created_at,1,10) >= ?');}
-    if(end!=null){costDateClauses.add('substr(s.created_at,1,10) < ?');}
-    final costWhere=[...costDateClauses,'s.status != ?'].join(' AND ');
-    final cost=await db.rawQuery('SELECT COALESCE(SUM(i.cost_total),0) cost FROM sale_items i JOIN sales s ON s.id=i.sale_id WHERE $costWhere',args);
+    final costDateClauses=<String>[];if(start!=null)costDateClauses.add('substr(s.created_at,1,10) >= ?');if(end!=null)costDateClauses.add('substr(s.created_at,1,10) < ?');
+    final cost=await db.rawQuery('SELECT COALESCE(SUM(i.cost_total),0) cost FROM sale_items i JOIN sales s ON s.id=i.sale_id WHERE ${[...costDateClauses,'s.status != ?'].join(' AND ')}',args);
     final expenseWhere=dateClauses.isEmpty?'1=1':dateClauses.join(' AND ');
-    final expenseArgs=dateArgs;
-    final expense=await db.rawQuery('SELECT COALESCE(SUM(amount),0) amount FROM expenses WHERE $expenseWhere',expenseArgs);
-    final total=(sales.first['total'] as num).toDouble();
-    final paid=(sales.first['paid'] as num).toDouble();
-    final debt=(sales.first['debt'] as num).toDouble();
-    final cogs=(cost.first['cost'] as num).toDouble();
-    final expenses=(expense.first['amount'] as num).toDouble();
-    return {'sales':total,'paid':paid,'debt':debt,'cost':cogs,'expenses':expenses,'grossProfit':total-cogs,'netProfit':total-cogs-expenses,'count':(sales.first['count'] as num).toDouble()};
+    final expense=await db.rawQuery('SELECT COALESCE(SUM(amount),0) amount FROM expenses WHERE $expenseWhere',dateArgs);
+    final refund=await db.rawQuery('SELECT COALESCE(SUM(amount),0) amount FROM refunds WHERE ${expenseWhere}',dateArgs);
+    final gross=(sales.first['total'] as num).toDouble();final paid=(sales.first['paid'] as num).toDouble();
+    final refunds=(refund.first['amount'] as num).toDouble();final revenue=gross-refunds;final cash=paid-refunds;
+    final cogs=(cost.first['cost'] as num).toDouble();final expenses=(expense.first['amount'] as num).toDouble();
+    return {'sales':revenue,'grossSales':gross,'paid':cash,'refunds':refunds,'debt':(sales.first['debt'] as num).toDouble(),'cost':cogs,'expenses':expenses,'grossProfit':revenue-cogs,'netProfit':revenue-cogs-expenses,'count':(sales.first['count'] as num).toDouble()};
   }
   Future<String> exportFinancialCsv({DateTime? from,DateTime? to}) async {
     final report=await financialReport(from:from,to:to);
@@ -333,11 +328,11 @@ class StoreDb {
       await txn.insert('activity',{'action':'Request converted to booking','details':'${request['ref']} → $ref','created_at':stamp()});
     });
   }
-  Future<void> backup() async {
+  Future<String> backup() async {
     await db.execute('PRAGMA wal_checkpoint(FULL)');
     final root=await getApplicationDocumentsDirectory(); final source=File(db.path);
     final dir=Directory(p.join(root.path,'CHESSE Drink Store Manager','Recovery Backups')); await dir.create(recursive:true);
-    await source.copy(p.join(dir.path,'backup_${DateTime.now().millisecondsSinceEpoch}.db'));
+    final target=p.join(dir.path,'backup_${DateTime.now().millisecondsSinceEpoch}.db');await source.copy(target);return target;
   }
   Future<void> backupIfDue() async {
     final prefs=await SharedPreferences.getInstance();final today=dayKey();
@@ -529,6 +524,7 @@ class _SalesPageState extends State<SalesPage> {
   final qty=TextEditingController(text:'1');
   final price=TextEditingController(text:(products.first['sell_price'] as num).toString());
   final paid=TextEditingController(text:'0');
+  final discount=TextEditingController(text:'0');
   final cart=<CartLine>[];
   double priceFor(Map<String,Object?> product,String selectedUnit){
    final bottle=(product['sell_price'] as num).toDouble();
@@ -551,17 +547,17 @@ class _SalesPageState extends State<SalesPage> {
      const Divider(),
      ListTile(title:const Text('Sale total'),trailing:Text(money.format(total),style:const TextStyle(fontWeight:FontWeight.bold))),
     ],
-    TextField(controller:paid,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Amount paid now')),
+    TextField(controller:discount,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Discount amount')),\n    TextField(controller:paid,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Amount paid now')),
     DropdownButtonFormField<String>(value:method,decoration:const InputDecoration(labelText:'Payment method'),items:const ['Cash','Transfer','POS','Other'].map((x)=>DropdownMenuItem(value:x,child:Text(x))).toList(),onChanged:(v)=>setD(()=>method=v??'Cash')),
    ]))),actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('Cancel')),FilledButton(onPressed:()async{try{
     if(cart.isEmpty)throw Exception('Add at least one product.');
     final received=double.parse(paid.text);
-    await StoreDb.instance.recordSale(customerId:customerId,lines:List<CartLine>.from(cart),paid:received,method:method);
+    await StoreDb.instance.recordSale(customerId:customerId,lines:List<CartLine>.from(cart),paid:received,method:method,discount:double.parse(discount.text));
     if(ctx.mounted)Navigator.pop(ctx);
     if(c.mounted){setState((){});widget.onDone();}
    }catch(e){if(ctx.mounted)ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content:Text(e.toString())));}},child:const Text('Complete sale'))]);
   }));
-  qty.dispose();price.dispose();paid.dispose();
+  qty.dispose();price.dispose();paid.dispose();discount.dispose();
  }
  @override Widget build(BuildContext c)=>PageShell(title:'Sales',action:FilledButton.icon(onPressed:()=>newSale(c),icon:const Icon(Icons.add),label:const Text('New sale')),child:DataList(future:StoreDb.instance.rows('sales'),emptyText:'No sales yet.',builder:(ctx,r)=>Card(child:ListTile(title:Text(r['ref'].toString()+' · '+money.format(r['total'])),subtitle:Text('Paid '+money.format(r['paid'])+' · Balance '+money.format(r['balance'])+' · '+r['status'].toString()),trailing:PopupMenuButton<String>(onSelected:(v)async{try{if(v=='receipt'){await showSaleReceipt(r['id'] as int);}else if(v=='cancel'){final reason=TextEditingController();final ok=await showDialog<bool>(context:ctx,builder:(d)=>AlertDialog(title:const Text('Cancel sale and restore stock?'),content:TextField(controller:reason,decoration:const InputDecoration(labelText:'Reason')),actions:[TextButton(onPressed:()=>Navigator.pop(d,false),child:const Text('Keep sale')),FilledButton(onPressed:()=>Navigator.pop(d,true),child:const Text('Confirm cancellation'))]));if(ok==true)await StoreDb.instance.cancelSale(r['id'] as int,reason.text.trim().isEmpty?'Cancelled by user':reason.text.trim());}else if(v=='refund'){await showForm(ctx,'Record refund',[const FormFieldSpec('amount','Refund amount',number:true),const FormFieldSpec('reason','Reason')],(x)=>StoreDb.instance.recordRefund(r['id'] as int,double.parse(x['amount']!),x['reason']!));}if(mounted)setState((){});}catch(e){if(ctx.mounted)ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content:Text(e.toString())));}},itemBuilder:(_)=>[const PopupMenuItem(value:'receipt',child:Text('Print / share PDF receipt')),if(r['status']!='reversed')const PopupMenuItem(value:'refund',child:Text('Record refund')),if(r['status']!='reversed')const PopupMenuItem(value:'cancel',child:Text('Cancel and restock'))])))));
 }
@@ -719,11 +715,11 @@ class _ReportsPageState extends State<ReportsPage> {
     if(value!=null){setState(()=>to=value);await load();}
   }
   Future<void> export() async {
-    try {
-      final path=await StoreDb.instance.exportFinancialCsv(from:from,to:to);
-      if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text('CSV saved: $path')));
-    } catch(e){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(e.toString())));}
+    try {final path=await StoreDb.instance.exportFinancialCsv(from:from,to:to);if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text('Summary CSV saved: $path')));}
+    catch(e){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(e.toString())));}
   }
+  Future<void> exportTransactions() async {try{final path=await StoreDb.instance.exportTransactionsCsv(from:from,to:to);if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text('Sales export saved: $path')));}catch(e){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(e.toString())));}}
+  Future<void> backupAndShare() async {try{final path=await StoreDb.instance.backup();await Share.shareXFiles([XFile(path)],text:'CHESSE Drink Store Manager database backup');}catch(e){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(e.toString())));}}
   Widget metric(String label,String value)=>Padding(padding:const EdgeInsets.symmetric(vertical:7),child:Row(children:[Expanded(child:Text(label)),Text(value,style:const TextStyle(fontWeight:FontWeight.w700))]));
   @override Widget build(BuildContext c) {
     final range=from==null&&to==null?'All time':'${from==null?'Beginning':dayKey(from)} – ${to==null?'Today':dayKey(to)}';
@@ -741,7 +737,7 @@ class _ReportsPageState extends State<ReportsPage> {
         Text(range,style:const TextStyle(color:Colors.grey,fontSize:12))
       ]))),
       Card(child:Padding(padding:const EdgeInsets.all(16),child:loading?const Center(child:CircularProgressIndicator()):Column(children:[
-        metric('Sales',money.format(data['sales']??0)),
+        metric('Net sales after refunds',money.format(data['sales']??0)),\n        metric('Refunds',money.format(data['refunds']??0)),
         metric('Cash received',money.format(data['paid']??0)),
         metric('Outstanding debt',money.format(data['debt']??0)),
         metric('Cost of goods sold',money.format(data['cost']??0)),
@@ -764,4 +760,4 @@ Widget reportRow(String a,String b) {
 }
 
 class ActivityPage extends StatelessWidget{const ActivityPage({super.key});@override Widget build(BuildContext c)=>Scaffold(appBar:AppBar(title:const Text('Activity history')),body:Padding(padding:const EdgeInsets.all(16),child:DataList(future:StoreDb.instance.rows('activity'),emptyText:'No activity yet.',builder:(c,r)=>Card(child:ListTile(title:Text('${r['action']}'),subtitle:Text('${r['details']} · ${r['created_at']}'))))));}
-class SettingsPage extends StatelessWidget{const SettingsPage({super.key,required this.onTheme,required this.onAccent,required this.mode,required this.accent});final ValueChanged<ThemeMode>onTheme;final ValueChanged<Color>onAccent;final ThemeMode mode;final Color accent;@override Widget build(BuildContext c)=>PageShell(title:'Settings',child:ListView(children:[Card(child:ListTile(leading:const Icon(Icons.store),title:const Text('Business profile'),subtitle:const Text('Store identity and receipt details'),onTap:()=>showForm(c,'Business profile',[const FormFieldSpec('name','Store name',initial:'My Drink Store'),const FormFieldSpec('phone','Phone',required:false),const FormFieldSpec('address','Address',required:false)],(v)async{for(final e in v.entries){await StoreDb.instance.db.insert('settings',{'key':'business_${e.key}','value':e.value},conflictAlgorithm:ConflictAlgorithm.replace);}}))),Card(child:SwitchListTile(value:mode==ThemeMode.dark,title:const Text('Dark appearance'),secondary:const Icon(Icons.dark_mode),onChanged:(v)=>onTheme(v?ThemeMode.dark:ThemeMode.light))),Card(child:ListTile(leading:const Icon(Icons.palette),title:const Text('Accent colour'),subtitle:const Text('Blue · Cyan · Purple · Green'),onTap:()=>showDialog(context:c,builder:(ctx)=>AlertDialog(title:const Text('Choose accent'),content:Wrap(spacing:12,children:[blue,cyan,Colors.deepPurple,Colors.teal,Colors.orange].map((x)=>InkWell(onTap:(){onAccent(x);Navigator.pop(ctx);},child:CircleAvatar(backgroundColor:x))).toList()))))),Card(child:ListTile(leading:const Icon(Icons.backup),title:const Text('Back up database now'),onTap:()async{await StoreDb.instance.backup();if(c.mounted)ScaffoldMessenger.of(c).showSnackBar(const SnackBar(content:Text('Local backup completed.')));})),Card(child:ListTile(leading:const Icon(Icons.restore),title:const Text('Restore database backup'),onTap:()async{try{final result=await FilePicker.platform.pickFiles(type:FileType.custom,allowedExtensions:['db']);final path=result?.files.single.path;if(path==null)return;final confirmed=await showDialog<bool>(context:c,builder:(ctx)=>AlertDialog(title:const Text('Restore backup?'),content:const Text('This replaces current data.'),actions:[TextButton(onPressed:()=>Navigator.pop(ctx,false),child:const Text('Cancel')),FilledButton(onPressed:()=>Navigator.pop(ctx,true),child:const Text('Restore'))]));if(confirmed==true){await StoreDb.instance.restoreBackup(path);if(c.mounted)ScaffoldMessenger.of(c).showSnackBar(const SnackBar(content:Text('Backup restored.')));}}catch(e){if(c.mounted)ScaffoldMessenger.of(c).showSnackBar(SnackBar(content:Text(e.toString())));}})),const Padding(padding:EdgeInsets.all(16),child:Text('CHESSE Drink Store Manager v1.0.0\nPowered by CHESSE Digital Solutions',textAlign:TextAlign.center))]));}
+class SettingsPage extends StatelessWidget{const SettingsPage({super.key,required this.onTheme,required this.onAccent,required this.mode,required this.accent});final ValueChanged<ThemeMode>onTheme;final ValueChanged<Color>onAccent;final ThemeMode mode;final Color accent;@override Widget build(BuildContext c)=>PageShell(title:'Settings',child:ListView(children:[Card(child:ListTile(leading:const Icon(Icons.store),title:const Text('Business profile'),subtitle:const Text('Store identity and receipt details'),onTap:()async{final rows=await StoreDb.instance.rows('settings',order:'key ASC');final saved={for(final x in rows)x['key'].toString():x['value'].toString()};await showForm(c,'Business profile',[FormFieldSpec('name','Store name',initial:saved['business_name']??'My Drink Store'),FormFieldSpec('phone','Phone',required:false,initial:saved['business_phone']??''),FormFieldSpec('address','Address',required:false,initial:saved['business_address']??'')],(v)async{for(final e in v.entries){await StoreDb.instance.db.insert('settings',{'key':'business_${e.key}','value':e.value},conflictAlgorithm:ConflictAlgorithm.replace);}});})),Card(child:SwitchListTile(value:mode==ThemeMode.dark,title:const Text('Dark appearance'),secondary:const Icon(Icons.dark_mode),onChanged:(v)=>onTheme(v?ThemeMode.dark:ThemeMode.light))),Card(child:ListTile(leading:const Icon(Icons.palette),title:const Text('Accent colour'),subtitle:const Text('Blue · Cyan · Purple · Green'),onTap:()=>showDialog(context:c,builder:(ctx)=>AlertDialog(title:const Text('Choose accent'),content:Wrap(spacing:12,children:[blue,cyan,Colors.deepPurple,Colors.teal,Colors.orange].map((x)=>InkWell(onTap:(){onAccent(x);Navigator.pop(ctx);},child:CircleAvatar(backgroundColor:x))).toList()))))),Card(child:ListTile(leading:const Icon(Icons.backup),title:const Text('Back up database now'),onTap:()async{final path=await StoreDb.instance.backup();await Share.shareXFiles([XFile(path)],text:'CHESSE Drink Store Manager database backup');})),Card(child:ListTile(leading:const Icon(Icons.restore),title:const Text('Restore database backup'),onTap:()async{try{final result=await FilePicker.platform.pickFiles(type:FileType.custom,allowedExtensions:['db']);final path=result?.files.single.path;if(path==null)return;final confirmed=await showDialog<bool>(context:c,builder:(ctx)=>AlertDialog(title:const Text('Restore backup?'),content:const Text('This replaces current data.'),actions:[TextButton(onPressed:()=>Navigator.pop(ctx,false),child:const Text('Cancel')),FilledButton(onPressed:()=>Navigator.pop(ctx,true),child:const Text('Restore'))]));if(confirmed==true){await StoreDb.instance.restoreBackup(path);if(c.mounted)ScaffoldMessenger.of(c).showSnackBar(const SnackBar(content:Text('Backup restored.')));}}catch(e){if(c.mounted)ScaffoldMessenger.of(c).showSnackBar(SnackBar(content:Text(e.toString())));}})),const Padding(padding:EdgeInsets.all(16),child:Text('CHESSE Drink Store Manager v1.0.0\nPowered by CHESSE Digital Solutions',textAlign:TextAlign.center))]));}
