@@ -262,7 +262,18 @@ class StoreDb {
       await txn.insert('activity',{'action':'Booking fulfilled','details':ref,'created_at':stamp()});
     });
   }
-  Future<void> changeBookingStatus(int bookingId,String nextStatus) async {\n    await db.transaction((txn)async{final rows=await txn.query('bookings',where:'id=?',whereArgs:[bookingId],limit:1);if(rows.isEmpty)throw Exception('Booking not found.');final b=rows.first;final current=b['status'].toString();final allowed=current=='Pending'?['Confirmed','Cancelled']:current=='Confirmed'?['Ready','Cancelled']:current=='Ready'?['Cancelled']:<String>[];if(!allowed.contains(nextStatus))throw Exception('Invalid booking status change: $current → $nextStatus.');await txn.update('bookings',{'status':nextStatus},where:'id=?',whereArgs:[bookingId]);await txn.insert('activity',{'action':'Booking status changed','details':'${b['ref']} · $current → $nextStatus','created_at':stamp()});});\n  }\n  Future<void> markBookingCollected(int bookingId) async {
+  Future<void> changeBookingStatus(int bookingId,String nextStatus) async {
+    await db.transaction((txn)async{
+      final rows=await txn.query('bookings',where:'id=?',whereArgs:[bookingId],limit:1);
+      if(rows.isEmpty)throw Exception('Booking not found.');
+      final b=rows.first;final current=b['status'].toString();
+      final allowed=current=='Pending'?['Confirmed','Cancelled']:current=='Confirmed'?['Ready','Cancelled']:current=='Ready'?['Cancelled']:<String>[];
+      if(!allowed.contains(nextStatus))throw Exception('Invalid booking status change: $current → $nextStatus.');
+      await txn.update('bookings',{'status':nextStatus},where:'id=?',whereArgs:[bookingId]);
+      await txn.insert('activity',{'action':'Booking status changed','details':'${b['ref']} · $current → $nextStatus','created_at':stamp()});
+    });
+  }
+  Future<void> markBookingCollected(int bookingId) async {
     await db.transaction((txn)async{final rows=await txn.query('bookings',where:'id=?',whereArgs:[bookingId],limit:1);if(rows.isEmpty)throw Exception('Booking not found.');final b=rows.first;if(b['status']!='Fulfilled')throw Exception('Fulfil the booking before marking it collected.');final sales=await txn.query('sales',where:'notes=?',whereArgs:['Fulfilled booking '+b['ref'].toString()],limit:1);if(sales.isEmpty)throw Exception('Linked sale was not found.');final sale=sales.first;if((sale['balance'] as num).toDouble()>0.005)throw Exception('Collect the outstanding balance before marking this booking collected.');await txn.update('bookings',{'status':'Collected'},where:'id=?',whereArgs:[bookingId]);await txn.insert('activity',{'action':'Booking collected','details':b['ref'].toString(),'created_at':stamp()});});
   }
   Future<void> addBookingDeposit(int bookingId,double amount,String method) async {
