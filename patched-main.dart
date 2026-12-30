@@ -8,10 +8,13 @@ import 'dart:convert';
 import 'package:crypto/crypto.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:pdf/widgets.dart' as pw;
+import 'package:printing/printing.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await StoreDb.instance.init();
+  await StoreDb.instance.backupIfDue();
   runApp(const ChesseDrinkApp());
 }
 
@@ -37,13 +40,17 @@ class ChesseDrinkApp extends StatefulWidget {
 class _ChesseDrinkAppState extends State<ChesseDrinkApp> {
  ThemeMode mode=ThemeMode.light;
  Color accent=blue;
+ @override void initState(){super.initState();_loadAppearance();}
+ Future<void> _loadAppearance() async {final p=await SharedPreferences.getInstance();final m=p.getString('appearance_mode');final a=p.getInt('appearance_accent');if(!mounted)return;setState((){mode=m=='dark'?ThemeMode.dark:ThemeMode.light;if(a!=null)accent=Color(a);});}
+ Future<void> _saveTheme(ThemeMode v) async {setState(()=>mode=v);final p=await SharedPreferences.getInstance();await p.setString('appearance_mode',v==ThemeMode.dark?'dark':'light');}
+ Future<void> _saveAccent(Color v) async {setState(()=>accent=v);final p=await SharedPreferences.getInstance();await p.setInt('appearance_accent',v.toARGB32());}
  @override Widget build(BuildContext context)=>MaterialApp(
   debugShowCheckedModeBanner:false,
   title:'CHESSE Drink Store Manager',
   themeMode:mode,
   theme:ThemeData(colorScheme:ColorScheme.fromSeed(seedColor:accent,brightness:Brightness.light),useMaterial3:true,scaffoldBackgroundColor:const Color(0xFFF4F7FC),cardTheme:const CardThemeData(elevation:0,margin:EdgeInsets.zero,shape:RoundedRectangleBorder(borderRadius:BorderRadius.all(Radius.circular(18))))),
   darkTheme:ThemeData(colorScheme:ColorScheme.fromSeed(seedColor:accent,brightness:Brightness.dark),useMaterial3:true),
-  home:PinGate(child:StoreHome(onTheme:(v)=>setState(()=>mode=v),onAccent:(v)=>setState(()=>accent=v),mode:mode,accent:accent)),
+  home:PinGate(child:StoreHome(onTheme:_saveTheme,onAccent:_saveAccent,mode:mode,accent:accent)),
  );
 }
 class StoreDb {
@@ -405,18 +412,26 @@ class _CustomersPageState extends State<CustomersPage> {
    }))
   ]));
 }
-class CustomerProfilePage extends StatelessWidget {
+class CustomerProfilePage extends StatefulWidget {
  const CustomerProfilePage({super.key,required this.customer});
  final Map<String,Object?> customer;
+ @override State<CustomerProfilePage> createState()=>_CustomerProfilePageState();
+}
+class _CustomerProfilePageState extends State<CustomerProfilePage>{
+ late Map<String,Object?> customer;
+ @override void initState(){super.initState();customer=Map<String,Object?>.from(widget.customer);}
+ Future<void> edit() async {await showForm(context,'Edit customer',[FormFieldSpec('name','Customer name',initial:customer['name']?.toString()??''),FormFieldSpec('phone','Phone',required:false,initial:customer['phone']?.toString()??''),FormFieldSpec('address','Address',required:false,initial:customer['address']?.toString()??''),FormFieldSpec('category','Category',required:false,initial:customer['category']?.toString()??''),FormFieldSpec('notes','Notes',required:false,initial:customer['notes']?.toString()??'')],(v)async{await StoreDb.instance.updateCustomer(customer['id'] as int,v);if(mounted)setState(()=>customer={...customer,...v});});}
  @override Widget build(BuildContext c) {
   final id=customer['id'] as int;
-  return Scaffold(appBar:AppBar(title:Text(customer['name'].toString())),body:ListView(padding:const EdgeInsets.all(16),children:[
+  return Scaffold(appBar:AppBar(title:Text(customer['name'].toString()),actions:[IconButton(onPressed:edit,icon:const Icon(Icons.edit),tooltip:'Edit customer')]),body:ListView(padding:const EdgeInsets.all(16),children:[
    Card(child:ListTile(title:Text(customer['name'].toString()),subtitle:Text((customer['phone']??'').toString()+' · '+(customer['address']??'').toString()))),
    FutureBuilder<List<Map<String,Object?>>>(future:StoreDb.instance.customerStatement(id),builder:(ctx,s){
     if(s.connectionState!=ConnectionState.done)return const LinearProgressIndicator();
     final rows=s.data??[];
     return Column(children:rows.map((r)=>Card(child:ListTile(title:Text(r['ref'].toString()+' · '+money.format(r['total'])),subtitle:Text('Paid '+money.format(r['paid'])+' · Balance '+money.format(r['balance']))))).toList());
    }),
+   const Padding(padding:EdgeInsets.only(top:18,bottom:8),child:Text('Payment history',style:TextStyle(fontWeight:FontWeight.bold,fontSize:17))),
+   FutureBuilder<List<Map<String,Object?>>>(future:StoreDb.instance.paymentHistory(id),builder:(ctx,s){if(s.connectionState!=ConnectionState.done)return const LinearProgressIndicator();final rows=s.data??[];if(rows.isEmpty)return const Text('No payments recorded.');return Column(children:rows.map((r)=>Card(child:ListTile(leading:const Icon(Icons.payments),title:Text(money.format(r['amount'])),subtitle:Text('${r['sale_ref']??'Payment'} · ${r['method']} · ${r['created_at']}')))).toList());}),
    FutureBuilder<List<Map<String,Object?>>>(future:StoreDb.instance.db.rawQuery("SELECT crate_type,SUM(CASE WHEN lower(kind) IN ('issued','owed') THEN qty WHEN lower(kind) IN ('returned','settled') THEN -qty ELSE 0 END) balance FROM crate_ledger WHERE customer_id=? GROUP BY lower(crate_type) HAVING balance>0",[id]),builder:(ctx,s){
     final rows=s.data??[];
     return Column(children:rows.map((r)=>ListTile(title:Text(r['crate_type'].toString()),trailing:Text(r['balance'].toString()+' owed'))).toList());
@@ -507,7 +522,28 @@ class _SalesPageState extends State<SalesPage> {
   }));
   qty.dispose();price.dispose();paid.dispose();
  }
- @override Widget build(BuildContext c)=>PageShell(title:'Sales',action:FilledButton.icon(onPressed:()=>newSale(c),icon:const Icon(Icons.add),label:const Text('New sale')),child:DataList(future:StoreDb.instance.rows('sales'),emptyText:'No sales yet.',builder:(ctx,r)=>Card(child:ListTile(title:Text(r['ref'].toString()+' · '+money.format(r['total'])),subtitle:Text('Paid '+money.format(r['paid'])+' · Balance '+money.format(r['balance']))))));
+ @override Widget build(BuildContext c)=>PageShell(title:'Sales',action:FilledButton.icon(onPressed:()=>newSale(c),icon:const Icon(Icons.add),label:const Text('New sale')),child:DataList(future:StoreDb.instance.rows('sales'),emptyText:'No sales yet.',builder:(ctx,r)=>Card(child:ListTile(title:Text(r['ref'].toString()+' · '+money.format(r['total'])),subtitle:Text('Paid '+money.format(r['paid'])+' · Balance '+money.format(r['balance'])+' · '+r['status'].toString()),trailing:PopupMenuButton<String>(onSelected:(v)async{try{if(v=='receipt'){await showSaleReceipt(r['id'] as int);}else if(v=='cancel'){final reason=TextEditingController();final ok=await showDialog<bool>(context:ctx,builder:(d)=>AlertDialog(title:const Text('Cancel sale and restore stock?'),content:TextField(controller:reason,decoration:const InputDecoration(labelText:'Reason')),actions:[TextButton(onPressed:()=>Navigator.pop(d,false),child:const Text('Keep sale')),FilledButton(onPressed:()=>Navigator.pop(d,true),child:const Text('Confirm cancellation'))]));if(ok==true)await StoreDb.instance.cancelSale(r['id'] as int,reason.text.trim().isEmpty?'Cancelled by user':reason.text.trim());}else if(v=='refund'){await showForm(ctx,'Record refund',[const FormFieldSpec('amount','Refund amount',number:true),const FormFieldSpec('reason','Reason')],(x)=>StoreDb.instance.recordRefund(r['id'] as int,double.parse(x['amount']!),x['reason']!));}if(mounted)setState((){});}catch(e){if(ctx.mounted)ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content:Text(e.toString())));}},itemBuilder:(_)=>[const PopupMenuItem(value:'receipt',child:Text('Print / share PDF receipt')),if(r['status']!='reversed')const PopupMenuItem(value:'refund',child:Text('Record refund')),if(r['status']!='reversed')const PopupMenuItem(value:'cancel',child:Text('Cancel and restock'))])))));
+}
+Future<void> showSaleReceipt(int saleId) async {
+ final db=StoreDb.instance.db;
+ final rows=await db.rawQuery('SELECT s.*,c.name customer,c.phone phone FROM sales s LEFT JOIN customers c ON c.id=s.customer_id WHERE s.id=?',[saleId]);
+ if(rows.isEmpty)throw Exception('Sale not found.');
+ final sale=rows.first;final items=await db.rawQuery('SELECT i.*,p.name product FROM sale_items i JOIN products p ON p.id=i.product_id WHERE i.sale_id=?',[saleId]);
+ final settings=await db.query('settings');
+ final store=settings.where((x)=>x['key']=='business_name').map((x)=>x['value']).firstOrNull??'CHESSE Drink Store';
+ final doc=pw.Document();
+ doc.addPage(pw.Page(build:(ctx)=>pw.Column(crossAxisAlignment:pw.CrossAxisAlignment.start,children:[
+  pw.Text(store.toString(),style:pw.TextStyle(fontSize:22,fontWeight:pw.FontWeight.bold)),
+  pw.Text('SALES RECEIPT',style:pw.TextStyle(fontSize:14,fontWeight:pw.FontWeight.bold)),
+  pw.SizedBox(height:8),pw.Text('Receipt: ${sale['ref']}'),pw.Text('Date: ${sale['created_at']}'),pw.Text('Customer: ${sale['customer']??'Walk-in'}'),pw.Divider(),
+  pw.Table.fromTextArray(headers:['Item','Qty','Unit price','Amount'],data:items.map((i)=>[i['product'].toString(),'${i['qty']} ${i['unit']}',money.format(i['unit_price']),money.format(i['line_total'])]).toList()),
+  pw.Divider(),pw.Align(alignment:pw.Alignment.centerRight,child:pw.Column(crossAxisAlignment:pw.CrossAxisAlignment.end,children:[
+   pw.Text('Subtotal: ${money.format(sale['subtotal']??sale['total'])}'),pw.Text('Discount: ${money.format(sale['discount']??0)}'),pw.Text('TOTAL: ${money.format(sale['total'])}',style:pw.TextStyle(fontWeight:pw.FontWeight.bold,fontSize:16)),pw.Text('Paid: ${money.format(sale['paid'])}'),pw.Text('Balance: ${money.format(sale['balance'])}')
+  ])),pw.SizedBox(height:18),pw.Text('Thank you for your patronage.')
+ ])));
+ final bytes=await doc.save();
+ await Printing.layoutPdf(onLayout:(format)async=>bytes);
+ await Printing.sharePdf(bytes:bytes,filename:'receipt_${sale['ref']}.pdf');
 }
 class CratesPage extends StatefulWidget {const CratesPage({super.key});@override State<CratesPage> createState()=>_CratesPageState();}
 class _CratesPageState extends State<CratesPage> {
