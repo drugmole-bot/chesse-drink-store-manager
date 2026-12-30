@@ -112,6 +112,30 @@ class StoreDb {
   }
   Future<List<Map<String,Object?>>> crateBalances() async => db.rawQuery("SELECT c.id customer_id,c.name customer_name,l.crate_type,SUM(CASE WHEN lower(l.kind) IN ('issued','owed','charge') THEN l.qty WHEN lower(l.kind) IN ('returned','settled') THEN -l.qty ELSE 0 END) balance,MAX(l.created_at) updated_at FROM crate_ledger l LEFT JOIN customers c ON c.id=l.customer_id GROUP BY l.customer_id,lower(l.crate_type) HAVING balance>0 ORDER BY c.name,l.crate_type");
   Future<List<Map<String,Object?>>> customerStatement(int customerId) async => db.rawQuery("SELECT s.id,s.ref,s.total,s.paid,s.balance,s.status,s.created_at FROM sales s WHERE s.customer_id=? ORDER BY s.id DESC",[customerId]);
+  Future<void> fulfillBooking(int bookingId) async {
+    await db.transaction((txn) async {
+      final booking=(await txn.query('bookings',where:'id=?',whereArgs:[bookingId],limit:1)).first;
+      if(['Collected','Cancelled'].contains(booking['status'])) throw Exception('This booking cannot be fulfilled again.');
+      final items=await txn.query('booking_items',where:'booking_id=?',whereArgs:[bookingId]);
+      if(items.isEmpty) throw Exception('This booking has no product lines.');
+      final ref=booking['ref'].toString();final total=(booking['total'] as num).toDouble();final deposit=(booking['deposit'] as num).toDouble();
+      if(deposit<0||deposit>total) throw Exception('Booking deposit is invalid.');
+      final saleId=await txn.insert('sales',{'ref':'FUL-'+ref,'customer_id':booking['customer_id'],'total':total,'paid':deposit,'balance':total-deposit,'status':deposit>=total?'paid':'completed','created_at':stamp(),'notes':'Fulfilled booking '+ref});
+      for(final item in items){
+        final product=(await txn.query('products',where:'id=?',whereArgs:[item['product_id']])).first;
+        final unit=item['unit'];final factor=unit=='crate'?(product['bottles_per_pack'] as int)*(product['packs_per_crate'] as int):unit=='pack'?(product['bottles_per_pack'] as int):1;
+        final bottles=((item['qty'] as num)*factor).round();final stock=product['stock_bottles'] as int;
+        if(stock<bottles)throw Exception('Insufficient stock to fulfil '+product['name'].toString()+'.');
+        final line=(item['qty'] as num).toDouble()*(item['unit_price'] as num).toDouble();
+        await txn.update('products',{'stock_bottles':stock-bottles},where:'id=?',whereArgs:[item['product_id']]);
+        await txn.insert('sale_items',{'sale_id':saleId,'product_id':item['product_id'],'qty':item['qty'],'unit':unit,'unit_price':item['unit_price'],'line_total':line,'cost_total':(item['qty'] as num).toDouble()*(product['cost_price'] as num).toDouble()*factor});
+        await txn.insert('stock_movements',{'product_id':item['product_id'],'qty_bottles':-bottles,'kind':'booking_fulfilment','reference':ref,'created_at':stamp()});
+      }
+      if(deposit>0)await txn.insert('payments',{'sale_id':saleId,'customer_id':booking['customer_id'],'amount':deposit,'method':'Deposit','reference':'DEP-'+DateTime.now().microsecondsSinceEpoch.toString(),'created_at':stamp(),'note':'Booking deposit'});
+      await txn.update('bookings',{'status':'Collected'},where:'id=?',whereArgs:[bookingId]);
+      await txn.insert('activity',{'action':'Booking fulfilled','details':ref,'created_at':stamp()});
+    });
+  }
   Future<void> addExpense(String category,double amount,String note) async { if(amount<=0) throw Exception('Enter a valid amount.'); await db.insert('expenses',{'category':category,'amount':amount,'note':note,'created_at':stamp()}); await log('Expense recorded','$category · ${money.format(amount)}'); }
   Future<void> restoreBackup(String sourcePath) async {
     final candidate=await openDatabase(sourcePath,readOnly:true);
