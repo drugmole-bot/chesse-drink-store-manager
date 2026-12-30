@@ -63,7 +63,7 @@ jobs:
                   if line.strip() == "dependencies {":
                       lines.insert(i + 1, '    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")')
                       break
-          p.write_text("\\n".join(lines) + "\\n")
+          p.write_text(chr(10).join(lines) + chr(10))
           PY
       - name: Install dependencies
         working-directory: app/chesse_drink_store_manager
