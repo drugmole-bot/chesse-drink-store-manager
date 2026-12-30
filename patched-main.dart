@@ -200,8 +200,8 @@ class StoreDb {
   });
   Future<void> addCrate({int? customerId,required String type,required int qty,required String kind,double value=0,String? note}) async {
     if(customerId==null) throw Exception('Select a customer for every crate movement.');
-    if(type.trim().isEmpty || (movement!='charge' && qty<=0) || (movement=='charge' && value<=0)) throw Exception('Enter a crate type and a positive physical quantity or charge value.');
     final movement=kind.toLowerCase().trim();
+    if(type.trim().isEmpty || (movement!='charge' && qty<=0) || (movement=='charge' && value<=0)) throw Exception('Enter a crate type and a positive physical quantity or charge value.');
     if(!['issued','owed','returned','settled','charge'].contains(movement)) throw Exception('Use issued, owed, returned, settled, or charge.');
     await db.transaction((txn) async {
       final rows=await txn.rawQuery("SELECT COALESCE(SUM(CASE WHEN lower(kind) IN ('issued','owed') THEN qty WHEN lower(kind) IN ('returned','settled') THEN -qty ELSE 0 END),0) balance FROM crate_ledger WHERE customer_id=? AND lower(crate_type)=lower(?)",[customerId,type.trim()]);
@@ -211,7 +211,7 @@ class StoreDb {
       await txn.insert('activity',{'action':'Crate movement','details':'Customer #$customerId · $movement · $qty × $type','created_at':stamp()});
     });
   }
-  Future<List<Map<String,Object?>>> crateBalances() async => db.rawQuery("SELECT c.id customer_id,c.name customer_name,l.crate_type,SUM(CASE WHEN lower(l.kind) IN ('issued','owed','charge') THEN l.qty WHEN lower(l.kind) IN ('returned','settled') THEN -l.qty ELSE 0 END) balance,MAX(l.created_at) updated_at FROM crate_ledger l LEFT JOIN customers c ON c.id=l.customer_id GROUP BY l.customer_id,lower(l.crate_type) HAVING balance>0 ORDER BY c.name,l.crate_type");
+  Future<List<Map<String,Object?>>> crateBalances() async => db.rawQuery("SELECT c.id customer_id,c.name customer_name,l.crate_type,SUM(CASE WHEN lower(l.kind) IN ('issued','owed') THEN l.qty WHEN lower(l.kind) IN ('returned','settled') THEN -l.qty ELSE 0 END) balance,MAX(l.created_at) updated_at FROM crate_ledger l LEFT JOIN customers c ON c.id=l.customer_id GROUP BY l.customer_id,lower(l.crate_type) HAVING balance>0 ORDER BY c.name,l.crate_type");
   Future<List<Map<String,Object?>>> customerStatement(int customerId) async => db.rawQuery("SELECT s.id,s.ref,s.total,s.paid,s.balance,s.status,s.created_at FROM sales s WHERE s.customer_id=? ORDER BY s.id DESC",[customerId]);
   Future<void> fulfillBooking(int bookingId) async {
     await db.transaction((txn) async {
@@ -254,8 +254,22 @@ class StoreDb {
   Future<void> addExpense(String category,double amount,String note) async { if(amount<=0) throw Exception('Enter a valid amount.'); await db.insert('expenses',{'category':category,'amount':amount,'note':note,'created_at':stamp()}); await log('Expense recorded','$category · ${money.format(amount)}'); }
   Future<void> restoreBackup(String sourcePath) async {
     final candidate=await openDatabase(sourcePath,readOnly:true);
-    try {final tables=await candidate.rawQuery("SELECT name FROM sqlite_master WHERE type='table'");final names=tables.map((r)=>r['name'].toString()).toSet();for(final required in ['customers','products','sales','crate_ledger','bookings','requests']){if(!names.contains(required))throw Exception('This is not a valid CHESSE backup.');}} finally {await candidate.close();}
-    final root=await getApplicationDocumentsDirectory();final target=File(p.join(root.path,'CHESSE Drink Store Manager','chesse_drink_store.db'));await _db?.close();_db=null;await File(sourcePath).copy(target.path);await init();await log('Database restored','Backup imported');
+    try {
+      final integrity=await candidate.rawQuery('PRAGMA integrity_check');
+      if(integrity.isEmpty||integrity.first.values.first.toString().toLowerCase()!='ok')throw Exception('Backup failed SQLite integrity validation.');
+      final tables=await candidate.rawQuery("SELECT name FROM sqlite_master WHERE type='table'");
+      final names=tables.map((r)=>r['name'].toString()).toSet();
+      for(final required in ['customers','products','sales','sale_items','payments','crate_ledger','bookings','booking_items','requests','expenses','settings']){if(!names.contains(required))throw Exception('This is not a complete CHESSE backup. Missing table: $required');}
+    } finally {await candidate.close();}
+    final root=await getApplicationDocumentsDirectory();
+    final dir=Directory(p.join(root.path,'CHESSE Drink Store Manager'));await dir.create(recursive:true);
+    final target=File(p.join(dir.path,'chesse_drink_store.db'));
+    final safety=File(p.join(dir.path,'Recovery Backups','pre_restore_${DateTime.now().millisecondsSinceEpoch}.db'));
+    await safety.parent.create(recursive:true);
+    if(await target.exists())await target.copy(safety.path);
+    await _db?.execute('PRAGMA wal_checkpoint(FULL)');await _db?.close();_db=null;
+    try {await File(sourcePath).copy(target.path);await init();await log('Database restored','Backup imported; previous database saved to ${safety.path}');}
+    catch(e){await _db?.close();_db=null;if(await safety.exists())await safety.copy(target.path);await init();throw Exception('Restore failed; previous data was recovered. $e');}
   }
 
   Future<Map<String,double>> financialReport({DateTime? from,DateTime? to}) async {
@@ -567,7 +581,7 @@ Future<void> showSaleReceipt(int saleId) async {
  if(rows.isEmpty)throw Exception('Sale not found.');
  final sale=rows.first;final items=await db.rawQuery('SELECT i.*,p.name product FROM sale_items i JOIN products p ON p.id=i.product_id WHERE i.sale_id=?',[saleId]);
  final settings=await db.query('settings');
- final store=settings.where((x)=>x['key']=='business_name').map((x)=>x['value']).firstOrNull??'CHESSE Drink Store';
+ final storeRow=settings.where((x)=>x['key']=='business_name');final store=storeRow.isEmpty?'CHESSE Drink Store':storeRow.first['value'];
  final doc=pw.Document();
  doc.addPage(pw.Page(build:(ctx)=>pw.Column(crossAxisAlignment:pw.CrossAxisAlignment.start,children:[
   pw.Text(store.toString(),style:pw.TextStyle(fontSize:22,fontWeight:pw.FontWeight.bold)),
