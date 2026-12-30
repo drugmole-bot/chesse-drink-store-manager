@@ -1,0 +1,1 @@
+CHESSE Drink Store Manager source transfer. The ZIP archive will be added in the next commit.
