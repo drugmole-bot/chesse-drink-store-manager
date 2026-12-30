@@ -360,20 +360,38 @@ class _SalesPageState extends State<SalesPage> {
   final customers=await StoreDb.instance.rows('customers');
   if(!c.mounted)return;
   if(products.isEmpty){ScaffoldMessenger.of(c).showSnackBar(const SnackBar(content:Text('Add products first.')));return;}
-  int? customerId;int productId=products.first['id'] as int;String unit='bottle';String method='Cash';
-  final qty=TextEditingController(text:'1');final price=TextEditingController(text:(products.first['sell_price'] as num).toString());final paid=TextEditingController(text:'0');
-  await showDialog(context:c,builder:(ctx)=>StatefulBuilder(builder:(ctx,setD)=>AlertDialog(title:const Text('New sale'),content:SizedBox(width:400,child:Column(mainAxisSize:MainAxisSize.min,children:[
-   DropdownButtonFormField<int?>(value:customerId,items:[const DropdownMenuItem<int?>(value:null,child:Text('Walk-in')),...customers.map((x)=>DropdownMenuItem<int?>(value:x['id'] as int,child:Text(x['name'].toString())))],onChanged:(v)=>setD(()=>customerId=v)),
-   DropdownButtonFormField<int>(value:productId,items:products.map((x)=>DropdownMenuItem<int>(value:x['id'] as int,child:Text(x['name'].toString()))).toList(),onChanged:(v)=>setD(()=>productId=v!)),
-   DropdownButtonFormField<String>(value:unit,items:const ['bottle','pack','crate'].map((x)=>DropdownMenuItem(value:x,child:Text(x))).toList(),onChanged:(v)=>setD(()=>unit=v??'bottle')),
-   TextField(controller:qty,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Quantity')),
-   TextField(controller:price,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Unit price')),
-   TextField(controller:paid,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Amount paid'))
-  ])),actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('Cancel')),FilledButton(onPressed:()async{try{
-   final q=double.parse(qty.text);final p=double.parse(price.text);final received=double.parse(paid.text);final pr=products.firstWhere((x)=>x['id']==productId);
-   await StoreDb.instance.recordSale(customerId:customerId,lines:[CartLine(productId,pr['name'].toString(),q,unit,p)],paid:received,method:method);
-   if(ctx.mounted)Navigator.pop(ctx);if(c.mounted){setState((){});widget.onDone();}
-  }catch(e){if(ctx.mounted)ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content:Text(e.toString())));}},child:const Text('Complete sale'))])));
+  int? customerId;
+  int productId=products.first['id'] as int;
+  String unit='bottle',method='Cash';
+  final qty=TextEditingController(text:'1');
+  final price=TextEditingController(text:(products.first['sell_price'] as num).toString());
+  final paid=TextEditingController(text:'0');
+  final cart=<CartLine>[];
+  await showDialog(context:c,builder:(ctx)=>StatefulBuilder(builder:(ctx,setD){
+   final total=cart.fold<double>(0,(sum,line)=>sum+line.qty*line.price);
+   return AlertDialog(title:const Text('New sale'),content:SizedBox(width:440,child:SingleChildScrollView(child:Column(mainAxisSize:MainAxisSize.min,children:[
+    DropdownButtonFormField<int?>(value:customerId,decoration:const InputDecoration(labelText:'Customer'),items:[const DropdownMenuItem<int?>(value:null,child:Text('Walk-in')),...customers.map((x)=>DropdownMenuItem<int?>(value:x['id'] as int,child:Text(x['name'].toString())))],onChanged:(v)=>setD(()=>customerId=v)),
+    DropdownButtonFormField<int>(value:productId,decoration:const InputDecoration(labelText:'Product'),items:products.map((x)=>DropdownMenuItem<int>(value:x['id'] as int,child:Text(x['name'].toString()))).toList(),onChanged:(v){if(v!=null)setD(()=>{productId=v;final pr=products.firstWhere((x)=>x['id']==v);price.text=(pr['sell_price'] as num).toString();});}),
+    DropdownButtonFormField<String>(value:unit,decoration:const InputDecoration(labelText:'Sell as'),items:const ['bottle','pack','crate'].map((x)=>DropdownMenuItem(value:x,child:Text(x))).toList(),onChanged:(v)=>setD(()=>unit=v??'bottle')),
+    TextField(controller:qty,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Quantity')),
+    TextField(controller:price,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Unit price')),
+    Align(alignment:Alignment.centerRight,child:TextButton.icon(onPressed:(){try{final q=double.parse(qty.text),p=double.parse(price.text);if(q<=0||p<0)throw Exception();final pr=products.firstWhere((x)=>x['id']==productId);setD(()=>cart.add(CartLine(productId,pr['name'].toString(),q,unit,p)));qty.text='1';}catch(_){ScaffoldMessenger.of(ctx).showSnackBar(const SnackBar(content:Text('Enter a valid quantity and price.')));}},icon:const Icon(Icons.add_shopping_cart),label:const Text('Add item'))),
+    if(cart.isNotEmpty) ...[
+     const Divider(),
+     ...cart.asMap().entries.map((entry)=>ListTile(dense:true,title:Text(entry.value.name),subtitle:Text('${entry.value.qty} × ${entry.value.unit} · ${money.format(entry.value.price)}'),trailing:Row(mainAxisSize:MainAxisSize.min,children:[Text(money.format(entry.value.qty*entry.value.price)),IconButton(onPressed:()=>setD(()=>cart.removeAt(entry.key)),icon:const Icon(Icons.close))]))),
+     const Divider(),
+     ListTile(title:const Text('Sale total'),trailing:Text(money.format(total),style:const TextStyle(fontWeight:FontWeight.bold))),
+    ],
+    TextField(controller:paid,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Amount paid now')),
+    DropdownButtonFormField<String>(value:method,decoration:const InputDecoration(labelText:'Payment method'),items:const ['Cash','Transfer','POS','Other'].map((x)=>DropdownMenuItem(value:x,child:Text(x))).toList(),onChanged:(v)=>setD(()=>method=v??'Cash')),
+   ]))),actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('Cancel')),FilledButton(onPressed:()async{try{
+    if(cart.isEmpty)throw Exception('Add at least one product.');
+    final received=double.parse(paid.text);
+    await StoreDb.instance.recordSale(customerId:customerId,lines:List<CartLine>.from(cart),paid:received,method:method);
+    if(ctx.mounted)Navigator.pop(ctx);
+    if(c.mounted){setState((){});widget.onDone();}
+   }catch(e){if(ctx.mounted)ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content:Text(e.toString())));}},child:const Text('Complete sale'))]);
+  }));
   qty.dispose();price.dispose();paid.dispose();
  }
  @override Widget build(BuildContext c)=>PageShell(title:'Sales',action:FilledButton.icon(onPressed:()=>newSale(c),icon:const Icon(Icons.add),label:const Text('New sale')),child:DataList(future:StoreDb.instance.rows('sales'),emptyText:'No sales yet.',builder:(ctx,r)=>Card(child:ListTile(title:Text(r['ref'].toString()+' · '+money.format(r['total'])),subtitle:Text('Paid '+money.format(r['paid'])+' · Balance '+money.format(r['balance']))))));
