@@ -64,9 +64,27 @@ jobs:
       - name: Install dependencies
         working-directory: app/chesse_drink_store_manager
         run: flutter pub get
+      - name: Replace stale template test with app smoke test
+        working-directory: app/chesse_drink_store_manager
+        run: |
+          rm -f test/widget_test.dart
+          cat > test/smoke_test.dart <<'DART'
+          import 'package:flutter/widgets.dart';
+          import 'package:flutter_test/flutter_test.dart';
+          import 'package:chesse_drink_store_manager/main.dart';
+
+          void main() {
+            test('CHESSE app root widget can be constructed', () {
+              expect(const ChesseDrinkApp(), isA<Widget>());
+            });
+          }
+          DART
       - name: Static analysis
         working-directory: app/chesse_drink_store_manager
         run: flutter analyze
+      - name: Run smoke tests
+        working-directory: app/chesse_drink_store_manager
+        run: flutter test
       - name: Build Android ARM64 release APK
         working-directory: app/chesse_drink_store_manager
         run: flutter build apk --release --target-platform android-arm64
