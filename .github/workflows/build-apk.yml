@@ -52,12 +52,18 @@ jobs:
               s = p.read_text().replace("-Xmx8G -XX:MaxMetaspaceSize=4G", "-Xmx2G -XX:MaxMetaspaceSize=1G")
               p.write_text(s)
           p = Path("android/app/build.gradle.kts")
-          s = p.read_text()
-          if "isCoreLibraryDesugaringEnabled" not in s:
-              s = s.replace("compileOptions {", "compileOptions {" + chr(10) + "        isCoreLibraryDesugaringEnabled = true")
-          if "coreLibraryDesugaring(" not in s:
-              s = s.replace("dependencies {", 'dependencies {' + chr(10) + '    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")')
-          p.write_text(s)
+          lines = p.read_text().splitlines()
+          if not any("isCoreLibraryDesugaringEnabled" in line for line in lines):
+              for i, line in enumerate(lines):
+                  if line.strip() == "compileOptions {":
+                      lines.insert(i + 1, "        isCoreLibraryDesugaringEnabled = true")
+                      break
+          if not any("coreLibraryDesugaring(" in line for line in lines):
+              for i, line in enumerate(lines):
+                  if line.strip() == "dependencies {":
+                      lines.insert(i + 1, '    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")')
+                      break
+          p.write_text("\\n".join(lines) + "\\n")
           PY
       - name: Install dependencies
         working-directory: app/chesse_drink_store_manager
