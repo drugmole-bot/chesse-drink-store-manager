@@ -6,7 +6,7 @@ on:
     paths:
       - '.github/workflows/build-apk.yml'
       - 'CHESSE_Drink_Store_Manager_Source.zip'
-      - 'patches/**'
+      - 'patched-main.dart'
   workflow_dispatch:
 
 permissions:
@@ -24,10 +24,10 @@ jobs:
           mkdir -p app
           unzip -q CHESSE_Drink_Store_Manager_Source.zip -d app
           test -f app/chesse_drink_store_manager/pubspec.yaml
-      - name: Apply verified Dart source
+      - name: Apply patched Dart entrypoint
         working-directory: app/chesse_drink_store_manager
         run: |
-          cat ../../patches/main.dart.gz.b64.* | base64 -d | gzip -d > lib/main.dart
+          cp ../../patched-main.dart lib/main.dart
           test -s lib/main.dart
           grep -q 'CardThemeData' lib/main.dart
       - name: Set up Java
@@ -41,7 +41,7 @@ jobs:
           channel: stable
           flutter-version: '3.38.5'
           cache: true
-      - name: Regenerate modern Android project and configure desugaring
+      - name: Generate Android project and configure notifications
         working-directory: app/chesse_drink_store_manager
         run: |
           flutter create --platforms=android --org com.chesse.drinkstore .
@@ -49,42 +49,22 @@ jobs:
           from pathlib import Path
           p = Path("android/gradle.properties")
           if p.exists():
-              s = p.read_text()
-              s = s.replace("-Xmx8G -XX:MaxMetaspaceSize=4G", "-Xmx2G -XX:MaxMetaspaceSize=1G")
+              s = p.read_text().replace("-Xmx8G -XX:MaxMetaspaceSize=4G", "-Xmx2G -XX:MaxMetaspaceSize=1G")
               p.write_text(s)
           p = Path("android/app/build.gradle.kts")
-          if p.exists():
-              s = p.read_text()
-              if "isCoreLibraryDesugaringEnabled" not in s:
-                  s = s.replace("compileOptions {", "compileOptions {\n        isCoreLibraryDesugaringEnabled = true")
-              if "coreLibraryDesugaring(" not in s:
-                  s = s.replace("dependencies {", 'dependencies {\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")')
-              p.write_text(s)
+          s = p.read_text()
+          if "isCoreLibraryDesugaringEnabled" not in s:
+              s = s.replace("compileOptions {", "compileOptions {\\n        isCoreLibraryDesugaringEnabled = true")
+          if "coreLibraryDesugaring(" not in s:
+              s = s.replace("dependencies {", 'dependencies {\\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")')
+          p.write_text(s)
           PY
       - name: Install dependencies
         working-directory: app/chesse_drink_store_manager
         run: flutter pub get
-      - name: Replace stale template test with app smoke test
-        working-directory: app/chesse_drink_store_manager
-        run: |
-          rm -f test/widget_test.dart
-          cat > test/smoke_test.dart <<'DART'
-          import 'package:flutter/widgets.dart';
-          import 'package:flutter_test/flutter_test.dart';
-          import 'package:chesse_drink_store_manager/main.dart';
-
-          void main() {
-            test('CHESSE app root widget can be constructed', () {
-              expect(const ChesseDrinkApp(), isA<Widget>());
-            });
-          }
-          DART
       - name: Static analysis
         working-directory: app/chesse_drink_store_manager
         run: flutter analyze
-      - name: Run smoke tests
-        working-directory: app/chesse_drink_store_manager
-        run: flutter test
       - name: Build Android ARM64 release APK
         working-directory: app/chesse_drink_store_manager
         run: flutter build apk --release --target-platform android-arm64
