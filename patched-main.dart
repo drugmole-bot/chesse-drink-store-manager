@@ -102,9 +102,20 @@ class StoreDb {
     await txn.update('sales',{'paid':(s['paid'] as num).toDouble()+amount,'balance':bal-amount,'status':bal-amount<0.01?'paid':'partial'},where:'id=?',whereArgs:[saleId]);
   });
   Future<void> addCrate({int? customerId,required String type,required int qty,required String kind,double value=0,String? note}) async {
-    if(qty<=0) throw Exception('Quantity must be positive.');
-    await db.insert('crate_ledger',{'customer_id':customerId,'crate_type':type,'qty':qty,'kind':kind,'value':value,'created_at':stamp(),'note':note}); await log('Crate entry','$kind · $qty · $type');
+    if(customerId==null) throw Exception('Select a customer for every crate movement.');
+    if(type.trim().isEmpty || qty<=0) throw Exception('Enter a crate type and a positive quantity.');
+    final movement=kind.toLowerCase().trim();
+    if(!['issued','owed','returned','settled','charge'].contains(movement)) throw Exception('Use issued, owed, returned, settled, or charge.');
+    await db.transaction((txn) async {
+      final rows=await txn.rawQuery("SELECT COALESCE(SUM(CASE WHEN lower(kind) IN ('issued','owed','charge') THEN qty WHEN lower(kind) IN ('returned','settled') THEN -qty ELSE 0 END),0) balance FROM crate_ledger WHERE customer_id=? AND lower(crate_type)=lower(?)",[customerId,type.trim()]);
+      final balance=(rows.first['balance'] as num).toInt();
+      if(['returned','settled'].contains(movement) && qty>balance) throw Exception('Cannot settle more crates than owed. Current balance: $balance.');
+      await txn.insert('crate_ledger',{'customer_id':customerId,'crate_type':type.trim(),'qty':qty,'kind':movement,'value':value,'created_at':stamp(),'note':note});
+      await txn.insert('activity',{'action':'Crate movement','details':'Customer #$customerId · $movement · $qty × $type','created_at':stamp()});
+    });
   }
+  Future<List<Map<String,Object?>>> crateBalances() async => db.rawQuery("SELECT c.id customer_id,c.name customer_name,l.crate_type,SUM(CASE WHEN lower(l.kind) IN ('issued','owed','charge') THEN l.qty WHEN lower(l.kind) IN ('returned','settled') THEN -l.qty ELSE 0 END) balance,MAX(l.created_at) updated_at FROM crate_ledger l LEFT JOIN customers c ON c.id=l.customer_id GROUP BY l.customer_id,lower(l.crate_type) HAVING balance>0 ORDER BY c.name,l.crate_type");
+  Future<List<Map<String,Object?>>> customerStatement(int customerId) async => db.rawQuery("SELECT s.id,s.ref,s.total,s.paid,s.balance,s.status,s.created_at FROM sales s WHERE s.customer_id=? ORDER BY s.id DESC",[customerId]);
   Future<void> addExpense(String category,double amount,String note) async { if(amount<=0) throw Exception('Enter a valid amount.'); await db.insert('expenses',{'category':category,'amount':amount,'note':note,'created_at':stamp()}); await log('Expense recorded','$category · ${money.format(amount)}'); }
   Future<void> backup() async {
     final root=await getApplicationDocumentsDirectory(); final source=File(p.join(root.path,'CHESSE Drink Store Manager','chesse_drink_store.db'));
