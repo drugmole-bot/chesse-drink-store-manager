@@ -297,8 +297,8 @@ class StoreDb {
     final target=File(p.join(dir.path,'chesse_drink_store.db'));
     final safety=File(p.join(dir.path,'Recovery Backups','pre_restore_${DateTime.now().millisecondsSinceEpoch}.db'));
     await safety.parent.create(recursive:true);
+    await _db?.rawQuery('PRAGMA wal_checkpoint(TRUNCATE)');await _db?.close();_db=null;
     if(await target.exists())await target.copy(safety.path);
-    await _db?.execute('PRAGMA wal_checkpoint(FULL)');await _db?.close();_db=null;
     try {await File(sourcePath).copy(target.path);await init();await log('Database restored','Backup imported; previous database saved to ${safety.path}');}
     catch(e){await _db?.close();_db=null;if(await safety.exists())await safety.copy(target.path);await init();throw Exception('Restore failed; previous data was recovered. $e');}
   }
