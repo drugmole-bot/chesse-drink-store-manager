@@ -175,7 +175,7 @@ class StoreDb {
       if(amount>paid-refunded.toDouble())throw Exception('Refund exceeds the amount received.');
       await txn.insert('refunds',{'sale_id':saleId,'amount':amount,'reason':reason,'created_at':stamp(),'restocked':0});
       final totalRefund=refunded.toDouble()+amount;
-      await txn.update('sales',{'status':totalRefund>=paid?'refunded':'partially_refunded'},where:'id=?',whereArgs:[saleId]);
+      await txn.update('sales',{'status':totalRefund>=paid-0.005?'refunded':'partially_refunded','balance':totalRefund>=paid-0.005?0:sale['balance']},where:'id=?',whereArgs:[saleId]);
     });
     await log('Refund recorded','Sale #$saleId · ${money.format(amount)}');
   }
@@ -397,7 +397,7 @@ class StoreDb {
     if(from!=null){clauses.add('substr(created_at,1,10)>=?');args.add(dayKey(from));}
     if(to!=null){clauses.add('substr(created_at,1,10)<=?');args.add(dayKey(to));}
     String filtered(String alias)=>clauses.isEmpty?'1=1':clauses.map((x)=>x.replaceAll('created_at','$alias.created_at')).join(' AND ');
-    return db.rawQuery("SELECT 'Sale payment' kind,'IN' direction,p.amount,p.method,p.created_at,p.reference FROM payments p WHERE ${filtered('p')} UNION ALL SELECT 'Booking deposit' kind,'IN' direction,bp.amount,bp.method,bp.created_at,bp.reference FROM booking_payments bp JOIN bookings b ON b.id=bp.booking_id WHERE ${filtered('bp')} AND b.status!='Collected' UNION ALL SELECT 'Expense' kind,'OUT' direction,e.amount,e.category method,e.created_at,'EXP-'||e.id reference FROM expenses e WHERE ${filtered('e')} UNION ALL SELECT 'Supplier payment' kind,'OUT' direction,pp.amount,pp.method,pp.created_at,pp.reference FROM purchase_payments pp WHERE ${filtered('pp')} UNION ALL SELECT 'Refund' kind,'OUT' direction,r.amount,r.reason method,r.created_at,'REF-'||r.id reference FROM refunds r WHERE ${filtered('r')} ORDER BY created_at DESC",[...args,...args,...args,...args,...args]);
+    return db.rawQuery("SELECT 'Sale payment' kind,'IN' direction,p.amount,p.method,p.created_at,p.reference FROM payments p WHERE ${filtered('p')} UNION ALL SELECT 'Booking deposit' kind,'IN' direction,bp.amount,bp.method,bp.created_at,bp.reference FROM booking_payments bp JOIN bookings b ON b.id=bp.booking_id WHERE ${filtered('bp')} AND b.status NOT IN ('Fulfilled','Collected') UNION ALL SELECT 'Expense' kind,'OUT' direction,e.amount,e.category method,e.created_at,'EXP-'||e.id reference FROM expenses e WHERE ${filtered('e')} UNION ALL SELECT 'Supplier payment' kind,'OUT' direction,pp.amount,pp.method,pp.created_at,pp.reference FROM purchase_payments pp WHERE ${filtered('pp')} UNION ALL SELECT 'Refund' kind,'OUT' direction,r.amount,r.reason method,r.created_at,'REF-'||r.id reference FROM refunds r WHERE ${filtered('r')} ORDER BY created_at DESC",[...args,...args,...args,...args,...args]);
   }
   Future<String> exportCashFlowCsv({DateTime? from,DateTime? to}) async {
     final data=await cashFlow(from:from,to:to);
