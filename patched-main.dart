@@ -60,7 +60,7 @@ class StoreDb {
     final root = await getApplicationDocumentsDirectory();
     final dir = Directory(p.join(root.path, 'CHESSE Drink Store Manager'));
     await dir.create(recursive: true);
-    _db = await openDatabase(p.join(dir.path, 'chesse_drink_store.db'), version: 2, onCreate: (db, v) async {
+    _db = await openDatabase(p.join(dir.path, 'chesse_drink_store.db'), version: 3, onCreate: (db, v) async {
       await db.execute('''CREATE TABLE customers(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,phone TEXT,address TEXT,category TEXT,notes TEXT,created_at TEXT NOT NULL)''');
       await db.execute('''CREATE TABLE products(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,brand TEXT,category TEXT,unit TEXT NOT NULL DEFAULT 'crate',bottles_per_pack INTEGER NOT NULL DEFAULT 1,packs_per_crate INTEGER NOT NULL DEFAULT 1,stock_bottles INTEGER NOT NULL DEFAULT 0,cost_price REAL NOT NULL DEFAULT 0,sell_price REAL NOT NULL DEFAULT 0,crate_price REAL NOT NULL DEFAULT 0,low_stock INTEGER NOT NULL DEFAULT 0,archived INTEGER NOT NULL DEFAULT 0)''');
       await db.execute('''CREATE TABLE sales(id INTEGER PRIMARY KEY AUTOINCREMENT,ref TEXT UNIQUE NOT NULL,customer_id INTEGER,subtotal REAL NOT NULL DEFAULT 0,discount REAL NOT NULL DEFAULT 0,total REAL NOT NULL,paid REAL NOT NULL,balance REAL NOT NULL,status TEXT NOT NULL,created_at TEXT NOT NULL,notes TEXT)''');
@@ -78,7 +78,7 @@ class StoreDb {
       await db.execute('''CREATE TABLE suppliers(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,phone TEXT,address TEXT,notes TEXT,created_at TEXT NOT NULL)''');
       await db.execute('''CREATE TABLE purchases(id INTEGER PRIMARY KEY AUTOINCREMENT,supplier_id INTEGER,ref TEXT UNIQUE NOT NULL,total REAL NOT NULL,paid REAL NOT NULL,balance REAL NOT NULL,status TEXT NOT NULL,created_at TEXT NOT NULL,note TEXT)''');
       await db.execute('''CREATE TABLE purchase_items(id INTEGER PRIMARY KEY AUTOINCREMENT,purchase_id INTEGER NOT NULL,product_id INTEGER NOT NULL,qty_bottles INTEGER NOT NULL,cost_per_bottle REAL NOT NULL,line_total REAL NOT NULL)''');
-      await db.execute('''CREATE TABLE damaged_stock(id INTEGER PRIMARY KEY AUTOINCREMENT,product_id INTEGER NOT NULL,qty_bottles INTEGER NOT NULL,reason TEXT NOT NULL,created_at TEXT NOT NULL,note TEXT)''');
+      await db.execute('''CREATE TABLE damaged_stock(id INTEGER PRIMARY KEY AUTOINCREMENT,product_id INTEGER NOT NULL,qty_bottles INTEGER NOT NULL,reason TEXT NOT NULL,expiry_date TEXT,created_at TEXT NOT NULL,note TEXT)''');
       await db.execute('''CREATE TABLE refunds(id INTEGER PRIMARY KEY AUTOINCREMENT,sale_id INTEGER NOT NULL,amount REAL NOT NULL,reason TEXT NOT NULL,created_at TEXT NOT NULL,restocked INTEGER NOT NULL DEFAULT 0)''');
       await db.execute('''CREATE TABLE booking_payments(id INTEGER PRIMARY KEY AUTOINCREMENT,booking_id INTEGER NOT NULL,amount REAL NOT NULL,method TEXT NOT NULL,reference TEXT UNIQUE NOT NULL,created_at TEXT NOT NULL,note TEXT)''');
       await db.insert('settings', {'key':'store_name','value':'My Drink Store'});
@@ -95,6 +95,7 @@ class StoreDb {
         await db.execute('''CREATE TABLE IF NOT EXISTS booking_payments(id INTEGER PRIMARY KEY AUTOINCREMENT,booking_id INTEGER NOT NULL,amount REAL NOT NULL,method TEXT NOT NULL,reference TEXT UNIQUE NOT NULL,created_at TEXT NOT NULL,note TEXT)''');
         await db.execute("UPDATE sales SET subtotal=total WHERE subtotal=0 AND discount=0");
       }
+      if(oldVersion<3){await db.execute('ALTER TABLE damaged_stock ADD COLUMN expiry_date TEXT');}
     });
   }
   Database get db => _db!;
@@ -104,25 +105,25 @@ class StoreDb {
   Future<List<Map<String,Object?>>> paymentHistory(int customerId) async => db.rawQuery('SELECT p.*,s.ref sale_ref FROM payments p LEFT JOIN sales s ON s.id=p.sale_id WHERE p.customer_id=? ORDER BY p.id DESC',[customerId]);
   Future<double> stockValuation() async {final r=await db.rawQuery('SELECT COALESCE(SUM(stock_bottles*cost_price),0) value FROM products WHERE archived=0');return (r.first['value'] as num).toDouble();}
   Future<int> addSupplier(Map<String,Object?> v) async => db.insert('suppliers',{...v,'created_at':stamp()});
-  Future<void> recordPurchase({required int productId,required int qtyBottles,required double costPerBottle,int? supplierId,String? note}) async {
+  Future<void> recordPurchase({required int productId,required int qtyBottles,required double costPerBottle,int? supplierId,double? paidAmount,String? note}) async {
     if(qtyBottles<=0||costPerBottle<0)throw Exception('Enter a positive stock quantity and valid cost.');
     await db.transaction((txn)async{
       final product=(await txn.query('products',where:'id=?',whereArgs:[productId],limit:1)).first;
-      final total=qtyBottles*costPerBottle;final ref='PUR-'+DateTime.now().microsecondsSinceEpoch.toString();
-      final purchaseId=await txn.insert('purchases',{'supplier_id':supplierId,'ref':ref,'total':total,'paid':total,'balance':0,'status':'paid','created_at':stamp(),'note':note});
+      final total=qtyBottles*costPerBottle;final paid=paidAmount??total;if(paid<0||paid>total)throw Exception('Amount paid must be between zero and the purchase total.');final balance=total-paid;final ref='PUR-'+DateTime.now().microsecondsSinceEpoch.toString();
+      final purchaseId=await txn.insert('purchases',{'supplier_id':supplierId,'ref':ref,'total':total,'paid':paid,'balance':balance,'status':balance<0.01?'paid':paid>0?'partial':'unpaid','created_at':stamp(),'note':note});
       await txn.insert('purchase_items',{'purchase_id':purchaseId,'product_id':productId,'qty_bottles':qtyBottles,'cost_per_bottle':costPerBottle,'line_total':total});
       final oldStock=product['stock_bottles'] as int;final oldCost=(product['cost_price'] as num).toDouble();final weightedCost=((oldStock*oldCost)+(qtyBottles*costPerBottle))/(oldStock+qtyBottles);await txn.update('products',{'stock_bottles':oldStock+qtyBottles,'cost_price':weightedCost},where:'id=?',whereArgs:[productId]);
       await txn.insert('stock_movements',{'product_id':productId,'qty_bottles':qtyBottles,'kind':'purchase','reference':ref,'created_at':stamp(),'note':note});
     });
     await log('Stock purchased','$qtyBottles bottles · ${money.format(qtyBottles*costPerBottle)}');
   }
-  Future<void> recordDamagedStock(int productId,int qty,String reason,String note) async {
+  Future<void> recordDamagedStock(int productId,int qty,String reason,String note,{String? expiryDate}) async {
     if(qty<=0||reason.trim().isEmpty)throw Exception('Enter quantity and damage reason.');
     await db.transaction((txn)async{
       final product=(await txn.query('products',where:'id=?',whereArgs:[productId],limit:1)).first;
       final stock=product['stock_bottles'] as int;if(qty>stock)throw Exception('Damaged quantity exceeds available stock.');
       await txn.update('products',{'stock_bottles':stock-qty},where:'id=?',whereArgs:[productId]);
-      await txn.insert('damaged_stock',{'product_id':productId,'qty_bottles':qty,'reason':reason,'created_at':stamp(),'note':note});
+      await txn.insert('damaged_stock',{'product_id':productId,'qty_bottles':qty,'reason':reason,'expiry_date':expiryDate,'created_at':stamp(),'note':note});
       await txn.insert('stock_movements',{'product_id':productId,'qty_bottles':-qty,'kind':'damaged','created_at':stamp(),'note':'$reason · $note'});
     });
     await log('Stock marked damaged','$qty bottles · $reason');
@@ -139,7 +140,9 @@ class StoreDb {
         await txn.update('products',{'stock_bottles':(product['stock_bottles'] as int)+bottles},where:'id=?',whereArgs:[item['product_id']]);
         await txn.insert('stock_movements',{'product_id':item['product_id'],'qty_bottles':bottles,'kind':'sale_reversal','reference':sale['ref'],'created_at':stamp(),'note':reason});
       }
-      await txn.insert('refunds',{'sale_id':saleId,'amount':sale['paid'],'reason':reason,'created_at':stamp(),'restocked':1});
+      final previous=(await txn.rawQuery('SELECT COALESCE(SUM(amount),0) amount FROM refunds WHERE sale_id=?',[saleId])).first['amount'] as num;
+      final remaining=((sale['paid'] as num).toDouble()-previous.toDouble()).clamp(0.0,double.infinity);
+      if(remaining>0)await txn.insert('refunds',{'sale_id':saleId,'amount':remaining,'reason':reason,'created_at':stamp(),'restocked':1});
       await txn.update('sales',{'status':'reversed','balance':0},where:'id=?',whereArgs:[saleId]);
     });
     await log('Sale cancelled','Sale #$saleId · $reason');
@@ -196,7 +199,10 @@ class StoreDb {
     final s=(await txn.query('sales',where:'id=?',whereArgs:[saleId])).first; final bal=(s['balance'] as num).toDouble();
     if(amount<=0||amount>bal) throw Exception('Payment exceeds outstanding balance.');
     await txn.insert('payments',{'sale_id':saleId,'customer_id':customerId,'amount':amount,'method':method,'reference':'PAY-${DateTime.now().microsecondsSinceEpoch}','created_at':stamp()});
-    await txn.update('sales',{'paid':(s['paid'] as num).toDouble()+amount,'balance':bal-amount,'status':bal-amount<0.01?'paid':'partial'},where:'id=?',whereArgs:[saleId]);
+    final priorRefund=(await txn.rawQuery('SELECT COALESCE(SUM(amount),0) amount FROM refunds WHERE sale_id=?',[saleId])).first['amount'] as num;
+    final nextBalance=bal-amount;final nextPaid=(s['paid'] as num).toDouble()+amount;
+    final nextStatus=priorRefund.toDouble()>0?(priorRefund.toDouble()>=nextPaid?'refunded':'partially_refunded'):(nextBalance<0.01?'paid':'partial');
+    await txn.update('sales',{'paid':nextPaid,'balance':nextBalance,'status':nextStatus},where:'id=?',whereArgs:[saleId]);
   });
   Future<void> addCrate({int? customerId,required String type,required int qty,required String kind,double value=0,String? note}) async {
     if(customerId==null) throw Exception('Select a customer for every crate movement.');
@@ -352,13 +358,24 @@ class StoreDb {
     final prefs=await SharedPreferences.getInstance();final today=dayKey();
     if(prefs.getString('last_auto_backup')==today)return;
     await backup();await prefs.setString('last_auto_backup',today);
+    final dir=Directory(p.join((await getApplicationDocumentsDirectory()).path,'CHESSE Drink Store Manager','Recovery Backups'));
+    final files=await dir.list().where((x)=>x is File && p.basename(x.path).startsWith('backup_')).cast<File>().toList();
+    files.sort((a,b)=>b.path.compareTo(a.path));for(final old in files.skip(30)){await old.delete();}
   }
   Future<List<Map<String,Object?>>> cashFlow({DateTime? from,DateTime? to}) async {
     final clauses=<String>[];final args=<Object?>[];
     if(from!=null){clauses.add('substr(created_at,1,10)>=?');args.add(dayKey(from));}
     if(to!=null){clauses.add('substr(created_at,1,10)<=?');args.add(dayKey(to));}
-    final where=clauses.isEmpty?'1=1':clauses.join(' AND ');
-    return db.rawQuery("SELECT 'Sale payment' kind,'IN' direction,amount,method,created_at,reference FROM payments WHERE $where UNION ALL SELECT 'Booking deposit' kind,'IN' direction,amount,method,created_at,reference FROM booking_payments WHERE $where UNION ALL SELECT 'Expense' kind,'OUT' direction,amount,category method,created_at,'EXP-'||id reference FROM expenses WHERE $where UNION ALL SELECT 'Stock purchase' kind,'OUT' direction,paid amount,note method,created_at,ref reference FROM purchases WHERE $where UNION ALL SELECT 'Refund' kind,'OUT' direction,amount,reason method,created_at,'REF-'||id reference FROM refunds WHERE $where ORDER BY created_at DESC",[...args,...args,...args,...args,...args]);
+    String filtered(String alias)=>clauses.isEmpty?'1=1':clauses.map((x)=>x.replaceAll('created_at','$alias.created_at')).join(' AND ');
+    return db.rawQuery("SELECT 'Sale payment' kind,'IN' direction,p.amount,p.method,p.created_at,p.reference FROM payments p WHERE ${filtered('p')} UNION ALL SELECT 'Booking deposit' kind,'IN' direction,bp.amount,bp.method,bp.created_at,bp.reference FROM booking_payments bp JOIN bookings b ON b.id=bp.booking_id WHERE ${filtered('bp')} AND b.status!='Collected' UNION ALL SELECT 'Expense' kind,'OUT' direction,e.amount,e.category method,e.created_at,'EXP-'||e.id reference FROM expenses e WHERE ${filtered('e')} UNION ALL SELECT 'Stock purchase' kind,'OUT' direction,pu.paid amount,pu.note method,pu.created_at,pu.ref reference FROM purchases pu WHERE ${filtered('pu')} UNION ALL SELECT 'Refund' kind,'OUT' direction,r.amount,r.reason method,r.created_at,'REF-'||r.id reference FROM refunds r WHERE ${filtered('r')} ORDER BY created_at DESC",[...args,...args,...args,...args,...args]);
+  }
+  Future<String> exportCashFlowCsv({DateTime? from,DateTime? to}) async {
+    final data=await cashFlow(from:from,to:to);
+    String cell(Object? v)=>'"'+(v?.toString()??'').replaceAll('"','""')+'"';
+    final rows=<List<Object?>>[['Type','Direction','Amount','Method / Details','Date','Reference'],...data.map((r)=>[r['kind'],r['direction'],r['amount'],r['method'],r['created_at'],r['reference']])];
+    final csv=rows.map((r)=>r.map(cell).join(',')).join('\\n');
+    final root=await getApplicationDocumentsDirectory();final dir=Directory(p.join(root.path,'CHESSE Drink Store Manager','Exported Reports'));await dir.create(recursive:true);
+    final file=File(p.join(dir.path,'cash_flow_${DateTime.now().millisecondsSinceEpoch}.csv'));await file.writeAsString(csv,flush:true);return file.path;
   }
   Future<String> exportTransactionsCsv({DateTime? from,DateTime? to}) async {
     final clauses=<String>[];final args=<Object?>[];
@@ -485,16 +502,18 @@ class _InventoryPageState extends State<InventoryPage> {
   final products=await StoreDb.instance.rows('products',where:'archived=0');final suppliers=damaged?<Map<String,Object?>>[]:await StoreDb.instance.rows('suppliers');
   if(!mounted||products.isEmpty)return;
   int productId=products.first['id'] as int;int? supplierId=suppliers.isEmpty?null:suppliers.first['id'] as int;
-  final qty=TextEditingController(text:'1');final cost=TextEditingController(text:(products.first['cost_price'] as num).toString());final reason=TextEditingController();final note=TextEditingController();
+  final qty=TextEditingController(text:'1');final cost=TextEditingController(text:(products.first['cost_price'] as num).toString());final paid=TextEditingController(text:'0');final reason=TextEditingController();final expiry=TextEditingController();final note=TextEditingController();
   await showDialog(context:context,builder:(ctx)=>StatefulBuilder(builder:(ctx,setD)=>AlertDialog(title:Text(damaged?'Record damaged / expired stock':'Record stock purchase'),content:SizedBox(width:420,child:SingleChildScrollView(child:Column(mainAxisSize:MainAxisSize.min,children:[
    DropdownButtonFormField<int>(value:productId,decoration:const InputDecoration(labelText:'Product'),items:products.map((x)=>DropdownMenuItem(value:x['id'] as int,child:Text(x['name'].toString()))).toList(),onChanged:(v){if(v!=null)setD(()=>{productId=v,cost.text=products.firstWhere((x)=>x['id']==v)['cost_price'].toString()});}),
    if(!damaged&&suppliers.isNotEmpty)DropdownButtonFormField<int?>(value:supplierId,decoration:const InputDecoration(labelText:'Supplier'),items:[const DropdownMenuItem<int?>(value:null,child:Text('No supplier selected')),...suppliers.map((x)=>DropdownMenuItem<int?>(value:x['id'] as int,child:Text(x['name'].toString())))],onChanged:(v)=>setD(()=>supplierId=v)),
    TextField(controller:qty,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Quantity in bottles')),
    if(!damaged)TextField(controller:cost,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Cost per bottle')),
+   if(!damaged)TextField(controller:paid,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Amount paid to supplier (optional; 0 if unpaid)')),
    if(damaged)TextField(controller:reason,decoration:const InputDecoration(labelText:'Damage / expiry reason')),
+   if(damaged)TextField(controller:expiry,decoration:const InputDecoration(labelText:'Expiry date (YYYY-MM-DD, optional)')),
    TextField(controller:note,decoration:const InputDecoration(labelText:'Notes (optional)'))
-  ]))),actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('Cancel')),FilledButton(onPressed:()async{try{final q=int.parse(qty.text);if(damaged){await StoreDb.instance.recordDamagedStock(productId,q,reason.text,note.text);}else{await StoreDb.instance.recordPurchase(productId:productId,qtyBottles:q,costPerBottle:double.parse(cost.text),supplierId:supplierId,note:note.text);}if(ctx.mounted)Navigator.pop(ctx);if(mounted)setState((){});}catch(e){if(ctx.mounted)ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content:Text(e.toString())));}},child:const Text('Save'))])));
-  qty.dispose();cost.dispose();reason.dispose();note.dispose();
+  ]))),actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('Cancel')),FilledButton(onPressed:()async{try{final q=int.parse(qty.text);if(damaged){await StoreDb.instance.recordDamagedStock(productId,q,reason.text,note.text,expiryDate:expiry.text.trim().isEmpty?null:expiry.text.trim());}else{await StoreDb.instance.recordPurchase(productId:productId,qtyBottles:q,costPerBottle:double.parse(cost.text),paidAmount:double.tryParse(paid.text)??0,supplierId:supplierId,note:note.text);}if(ctx.mounted)Navigator.pop(ctx);if(mounted)setState((){});}catch(e){if(ctx.mounted)ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content:Text(e.toString())));}},child:const Text('Save'))])));
+  qty.dispose();cost.dispose();paid.dispose();reason.dispose();expiry.dispose();note.dispose();
  }
  Future<void> move(Map<String,Object?> product,bool receive) async {
   await showForm(context,receive?'Receive stock':'Adjust stock',[const FormFieldSpec('qty','Bottle quantity',number:true),const FormFieldSpec('note','Note',required:false)],(v)async{
@@ -564,7 +583,8 @@ class _SalesPageState extends State<SalesPage> {
      const Divider(),
      ListTile(title:const Text('Sale total'),trailing:Text(money.format(total),style:const TextStyle(fontWeight:FontWeight.bold))),
     ],
-    TextField(controller:discount,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Discount amount')),\n    TextField(controller:paid,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Amount paid now')),
+    TextField(controller:discount,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Discount amount')),
+    TextField(controller:paid,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Amount paid now')),
     DropdownButtonFormField<String>(value:method,decoration:const InputDecoration(labelText:'Payment method'),items:const ['Cash','Transfer','POS','Other'].map((x)=>DropdownMenuItem(value:x,child:Text(x))).toList(),onChanged:(v)=>setD(()=>method=v??'Cash')),
    ]))),actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('Cancel')),FilledButton(onPressed:()async{try{
     if(cart.isEmpty)throw Exception('Add at least one product.');
@@ -735,7 +755,8 @@ class _ReportsPageState extends State<ReportsPage> {
     try {final path=await StoreDb.instance.exportFinancialCsv(from:from,to:to);if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text('Summary CSV saved: $path')));}
     catch(e){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(e.toString())));}
   }
-  Future<void> exportTransactions() async {try{final path=await StoreDb.instance.exportTransactionsCsv(from:from,to:to);if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text('Sales export saved: $path')));}catch(e){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(e.toString())));}}
+  Future<void> exportTransactions() async {try{final path=await StoreDb.instance.exportTransactionsCsv(from:from,to:to);await Share.shareXFiles([XFile(path)],text:'CHESSE sales transaction export');}catch(e){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(e.toString())));}}
+  Future<void> exportCashFlow() async {try{final path=await StoreDb.instance.exportCashFlowCsv(from:from,to:to);await Share.shareXFiles([XFile(path)],text:'CHESSE cash flow export');}catch(e){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(e.toString())));}}
   Future<void> backupAndShare() async {try{final path=await StoreDb.instance.backup();await Share.shareXFiles([XFile(path)],text:'CHESSE Drink Store Manager database backup');}catch(e){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(e.toString())));}}
   Widget metric(String label,String value)=>Padding(padding:const EdgeInsets.symmetric(vertical:7),child:Row(children:[Expanded(child:Text(label)),Text(value,style:const TextStyle(fontWeight:FontWeight.w700))]));
   @override Widget build(BuildContext c) {
@@ -764,7 +785,10 @@ class _ReportsPageState extends State<ReportsPage> {
         metric('Net profit',money.format(data['netProfit']??0)),
         metric('Transactions',(data['count']??0).toInt().toString()),
       ]))),
-      Card(child:ListTile(leading:const Icon(Icons.file_download),title:const Text('Export financial report (CSV)'),subtitle:const Text('Saved in Documents / CHESSE Drink Store Manager / Exported Reports'),onTap:export)),
+      Card(child:ListTile(leading:const Icon(Icons.file_download),title:const Text('Export financial summary (CSV)'),subtitle:const Text('Share the report or save it to Files'),onTap:export)),
+      Card(child:ListTile(leading:const Icon(Icons.table_view),title:const Text('Export sales transactions (CSV)'),onTap:exportTransactions)),
+      Card(child:ListTile(leading:const Icon(Icons.swap_vert),title:const Text('Export cash-flow ledger (CSV)'),onTap:exportCashFlow)),
+      Card(child:FutureBuilder<List<Map<String,Object?>>>(future:StoreDb.instance.cashFlow(from:from,to:to),builder:(ctx,s){final rows=s.data??[];final incoming=rows.where((x)=>x['direction']=='IN').fold<double>(0,(a,x)=>a+(x['amount'] as num).toDouble());final outgoing=rows.where((x)=>x['direction']=='OUT').fold<double>(0,(a,x)=>a+(x['amount'] as num).toDouble());return ExpansionTile(title:const Text('Cash-flow ledger'),subtitle:Text('In ${money.format(incoming)} · Out ${money.format(outgoing)} · Net ${money.format(incoming-outgoing)}'),children:rows.take(20).map((x)=>ListTile(dense:true,title:Text('${x['kind']} · ${x['reference']}'),subtitle:Text('${x['created_at']} · ${x['method']}'),trailing:Text('${x['direction']=='IN'?'+':'−'}${money.format(x['amount'])}'))).toList());})),
       Card(child:ListTile(leading:const Icon(Icons.backup),title:const Text('Create backup'),onTap:()async{await StoreDb.instance.backup();if(c.mounted)ScaffoldMessenger.of(c).showSnackBar(const SnackBar(content:Text('Backup saved.')));})),
       Card(child:ListTile(leading:const Icon(Icons.history),title:const Text('Activity history'),onTap:()=>Navigator.push(c,MaterialPageRoute(builder:(_)=>const ActivityPage()))))
     ]));
