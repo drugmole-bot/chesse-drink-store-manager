@@ -59,11 +59,17 @@ jobs:
                       lines.insert(i + 1, "        isCoreLibraryDesugaringEnabled = true")
                       break
           if not any("coreLibraryDesugaring(" in line for line in lines):
-              for i, line in enumerate(lines):
-                  if line.strip() == "dependencies {":
-                      lines.insert(i + 1, '    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")')
-                      break
+              lines.extend([
+                  "",
+                  "dependencies {",
+                  '    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")',
+                  "}",
+              ])
           p.write_text(chr(10).join(lines) + chr(10))
+          print("---- android/app/build.gradle.kts ----")
+          print(p.read_text())
+          assert "isCoreLibraryDesugaringEnabled = true" in p.read_text()
+          assert 'coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")' in p.read_text()
           PY
       - name: Install dependencies
         working-directory: app/chesse_drink_store_manager
