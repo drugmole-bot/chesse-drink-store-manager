@@ -30,7 +30,22 @@ class _PinGateState extends State<PinGate>{final pin=TextEditingController(),con
  @override Widget build(BuildContext c){if(unlocked)return widget.child;if(loading)return const Scaffold(body:Center(child:CircularProgressIndicator()));return Scaffold(body:Center(child:SingleChildScrollView(padding:const EdgeInsets.all(28),child:ConstrainedBox(constraints:const BoxConstraints(maxWidth:360),child:Column(mainAxisSize:MainAxisSize.min,children:[const Icon(Icons.local_drink,size:60,color:blue),const Text('CHESSE DRINK STORE',style:TextStyle(fontSize:20,fontWeight:FontWeight.w900)),Text(setup?'Create administrator PIN':'Enter administrator PIN'),TextField(controller:pin,keyboardType:TextInputType.number,maxLength:6,obscureText:!visible,decoration:InputDecoration(labelText:'6-digit PIN',counterText:'',suffixIcon:IconButton(onPressed:()=>setState(()=>visible=!visible),icon:Icon(visible?Icons.visibility_off:Icons.visibility)))),if(setup)TextField(controller:confirm,keyboardType:TextInputType.number,maxLength:6,obscureText:true,decoration:const InputDecoration(labelText:'Confirm PIN',counterText:'')),FilledButton(onPressed:submit,child:Text(setup?'Set PIN':'Unlock'))])))));}
  @override void dispose(){pin.dispose();confirm.dispose();super.dispose();}
 }
-class ChesseDrinkApp extends StatefulWidget
+class ChesseDrinkApp extends StatefulWidget {
+ const ChesseDrinkApp({super.key});
+ @override State<ChesseDrinkApp> createState()=>_ChesseDrinkAppState();
+}
+class _ChesseDrinkAppState extends State<ChesseDrinkApp> {
+ ThemeMode mode=ThemeMode.light;
+ Color accent=blue;
+ @override Widget build(BuildContext context)=>MaterialApp(
+  debugShowCheckedModeBanner:false,
+  title:'CHESSE Drink Store Manager',
+  themeMode:mode,
+  theme:ThemeData(colorScheme:ColorScheme.fromSeed(seedColor:accent,brightness:Brightness.light),useMaterial3:true,scaffoldBackgroundColor:const Color(0xFFF4F7FC),cardTheme:const CardThemeData(elevation:0,margin:EdgeInsets.zero,shape:RoundedRectangleBorder(borderRadius:BorderRadius.all(Radius.circular(18))))),
+  darkTheme:ThemeData(colorScheme:ColorScheme.fromSeed(seedColor:accent,brightness:Brightness.dark),useMaterial3:true),
+  home:PinGate(child:StoreHome(onTheme:(v)=>setState(()=>mode=v),onAccent:(v)=>setState(()=>accent=v),mode:mode,accent:accent)),
+ );
+}
 class StoreDb {
   StoreDb._(); static final instance = StoreDb._(); Database? _db;
   Future<void> init() async {
