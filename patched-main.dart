@@ -161,13 +161,20 @@ class StoreDb {
   Future<Map<String,double>> financialReport({DateTime? from,DateTime? to}) async {
     final start=from==null?null:DateFormat('yyyy-MM-dd').format(from);
     final end=to==null?null:DateFormat('yyyy-MM-dd').format(to.add(const Duration(days:1)));
-    final where=start==null?'status != ?':'substr(created_at,1,10) >= ? AND substr(created_at,1,10) < ? AND status != ?';
-    final args=start==null?['reversed']:[start,end!,'reversed'];
+    final dateClauses=<String>[];
+    final dateArgs=<Object?>[];
+    if(start!=null){dateClauses.add('substr(created_at,1,10) >= ?');dateArgs.add(start);}
+    if(end!=null){dateClauses.add('substr(created_at,1,10) < ?');dateArgs.add(end);}
+    final where=[...dateClauses,'status != ?'].join(' AND ');
+    final args=[...dateArgs,'reversed'];
     final sales=await db.rawQuery('SELECT COALESCE(SUM(total),0) total,COALESCE(SUM(paid),0) paid,COALESCE(SUM(balance),0) debt,COUNT(*) count FROM sales WHERE $where',args);
-    final costWhere=start==null?'s.status != ?':'substr(s.created_at,1,10) >= ? AND substr(s.created_at,1,10) < ? AND s.status != ?';
+    final costDateClauses=<String>[];
+    if(start!=null){costDateClauses.add('substr(s.created_at,1,10) >= ?');}
+    if(end!=null){costDateClauses.add('substr(s.created_at,1,10) < ?');}
+    final costWhere=[...costDateClauses,'s.status != ?'].join(' AND ');
     final cost=await db.rawQuery('SELECT COALESCE(SUM(i.cost_total),0) cost FROM sale_items i JOIN sales s ON s.id=i.sale_id WHERE $costWhere',args);
-    final expenseWhere=start==null?'1=1':'substr(created_at,1,10) >= ? AND substr(created_at,1,10) < ?';
-    final expenseArgs=start==null?[]:[start,end!];
+    final expenseWhere=dateClauses.isEmpty?'1=1':dateClauses.join(' AND ');
+    final expenseArgs=dateArgs;
     final expense=await db.rawQuery('SELECT COALESCE(SUM(amount),0) amount FROM expenses WHERE $expenseWhere',expenseArgs);
     final total=(sales.first['total'] as num).toDouble();
     final paid=(sales.first['paid'] as num).toDouble();
@@ -367,12 +374,18 @@ class _SalesPageState extends State<SalesPage> {
   final price=TextEditingController(text:(products.first['sell_price'] as num).toString());
   final paid=TextEditingController(text:'0');
   final cart=<CartLine>[];
+  double priceFor(Map<String,Object?> product,String selectedUnit){
+   final bottle=(product['sell_price'] as num).toDouble();
+   if(selectedUnit=='crate')return (product['crate_price'] as num).toDouble();
+   if(selectedUnit=='pack')return bottle*(product['bottles_per_pack'] as num).toDouble();
+   return bottle;
+  }
   await showDialog(context:c,builder:(ctx)=>StatefulBuilder(builder:(ctx,setD){
    final total=cart.fold<double>(0,(sum,line)=>sum+line.qty*line.price);
    return AlertDialog(title:const Text('New sale'),content:SizedBox(width:440,child:SingleChildScrollView(child:Column(mainAxisSize:MainAxisSize.min,children:[
     DropdownButtonFormField<int?>(value:customerId,decoration:const InputDecoration(labelText:'Customer'),items:[const DropdownMenuItem<int?>(value:null,child:Text('Walk-in')),...customers.map((x)=>DropdownMenuItem<int?>(value:x['id'] as int,child:Text(x['name'].toString())))],onChanged:(v)=>setD(()=>customerId=v)),
-    DropdownButtonFormField<int>(value:productId,decoration:const InputDecoration(labelText:'Product'),items:products.map((x)=>DropdownMenuItem<int>(value:x['id'] as int,child:Text(x['name'].toString()))).toList(),onChanged:(v){if(v!=null)setD((){productId=v;final pr=products.firstWhere((x)=>x['id']==v);price.text=(pr['sell_price'] as num).toString();});}),
-    DropdownButtonFormField<String>(value:unit,decoration:const InputDecoration(labelText:'Sell as'),items:const ['bottle','pack','crate'].map((x)=>DropdownMenuItem(value:x,child:Text(x))).toList(),onChanged:(v)=>setD(()=>unit=v??'bottle')),
+    DropdownButtonFormField<int>(value:productId,decoration:const InputDecoration(labelText:'Product'),items:products.map((x)=>DropdownMenuItem<int>(value:x['id'] as int,child:Text(x['name'].toString()))).toList(),onChanged:(v){if(v!=null)setD((){productId=v;final pr=products.firstWhere((x)=>x['id']==v);price.text=priceFor(pr,unit).toString();});}),
+    DropdownButtonFormField<String>(value:unit,decoration:const InputDecoration(labelText:'Sell as'),items:const ['bottle','pack','crate'].map((x)=>DropdownMenuItem(value:x,child:Text(x))).toList(),onChanged:(v)=>setD((){unit=v??'bottle';final pr=products.firstWhere((x)=>x['id']==productId);price.text=priceFor(pr,unit).toString();})),
     TextField(controller:qty,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Quantity')),
     TextField(controller:price,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Unit price')),
     Align(alignment:Alignment.centerRight,child:TextButton.icon(onPressed:(){try{final q=double.parse(qty.text),p=double.parse(price.text);if(q<=0||p<0)throw Exception();final pr=products.firstWhere((x)=>x['id']==productId);setD(()=>cart.add(CartLine(productId,pr['name'].toString(),q,unit,p)));qty.text='1';}catch(_){ScaffoldMessenger.of(ctx).showSnackBar(const SnackBar(content:Text('Enter a valid quantity and price.')));}},icon:const Icon(Icons.add_shopping_cart),label:const Text('Add item'))),
