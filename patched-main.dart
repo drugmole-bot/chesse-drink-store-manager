@@ -116,6 +116,33 @@ class StoreDb {
   }
   Future<List<Map<String,Object?>>> crateBalances() async => db.rawQuery("SELECT c.id customer_id,c.name customer_name,l.crate_type,SUM(CASE WHEN lower(l.kind) IN ('issued','owed','charge') THEN l.qty WHEN lower(l.kind) IN ('returned','settled') THEN -l.qty ELSE 0 END) balance,MAX(l.created_at) updated_at FROM crate_ledger l LEFT JOIN customers c ON c.id=l.customer_id GROUP BY l.customer_id,lower(l.crate_type) HAVING balance>0 ORDER BY c.name,l.crate_type");
   Future<List<Map<String,Object?>>> customerStatement(int customerId) async => db.rawQuery("SELECT s.id,s.ref,s.total,s.paid,s.balance,s.status,s.created_at FROM sales s WHERE s.customer_id=? ORDER BY s.id DESC",[customerId]);
+  Future<void> fulfillBooking(int bookingId) async {
+    await db.transaction((txn) async {
+      final booking=(await txn.query('bookings',where:'id=?',whereArgs:[bookingId],limit:1)).first;
+      if(['Collected','Cancelled'].contains(booking['status'])) throw Exception('This booking cannot be fulfilled again.');
+      final items=await txn.query('booking_items',where:'booking_id=?',whereArgs:[bookingId]);
+      if(items.isEmpty) throw Exception('This booking has no product lines.');
+      final ref=booking['ref'].toString();
+      final total=(booking['total'] as num).toDouble();
+      final deposit=(booking['deposit'] as num).toDouble();
+      if(deposit<0||deposit>total) throw Exception('Booking deposit is invalid.');
+      final saleId=await txn.insert('sales',{'ref':'FUL-$ref','customer_id':booking['customer_id'],'total':total,'paid':deposit,'balance':total-deposit,'status':deposit>=total?'paid':'completed','created_at':stamp(),'notes':'Fulfilled booking $ref'});
+      for(final item in items){
+        final product=(await txn.query('products',where:'id=?',whereArgs:[item['product_id']])).first;
+        final factor=item['unit']=='crate'?(product['bottles_per_pack'] as int)*(product['packs_per_crate'] as int):item['unit']=='pack'?(product['bottles_per_pack'] as int):1;
+        final bottles=((item['qty'] as num)*factor).round();
+        final stock=product['stock_bottles'] as int;
+        if(stock<bottles) throw Exception('Insufficient stock to fulfil '+product['name'].toString()+'.');
+        final line=(item['qty'] as num).toDouble()*(item['unit_price'] as num).toDouble();
+        await txn.update('products',{'stock_bottles':stock-bottles},where:'id=?',whereArgs:[item['product_id']]);
+        await txn.insert('sale_items',{'sale_id':saleId,'product_id':item['product_id'],'qty':item['qty'],'unit':item['unit'],'unit_price':item['unit_price'],'line_total':line,'cost_total':(item['qty'] as num).toDouble()*(product['cost_price'] as num).toDouble()*factor});
+        await txn.insert('stock_movements',{'product_id':item['product_id'],'qty_bottles':-bottles,'kind':'booking_fulfilment','reference':ref,'created_at':stamp()});
+      }
+      if(deposit>0) await txn.insert('payments',{'sale_id':saleId,'customer_id':booking['customer_id'],'amount':deposit,'method':'Deposit','reference':'DEP-'+DateTime.now().microsecondsSinceEpoch,'created_at':stamp(),'note':'Booking deposit'});
+      await txn.update('bookings',{'status':'Collected'},where:'id=?',whereArgs:[bookingId]);
+      await txn.insert('activity',{'action':'Booking fulfilled','details':ref,'created_at':stamp()});
+    });
+  }
   Future<void> addExpense(String category,double amount,String note) async { if(amount<=0) throw Exception('Enter a valid amount.'); await db.insert('expenses',{'category':category,'amount':amount,'note':note,'created_at':stamp()}); await log('Expense recorded','$category · ${money.format(amount)}'); }
   Future<void> backup() async {
     final root=await getApplicationDocumentsDirectory(); final source=File(p.join(root.path,'CHESSE Drink Store Manager','chesse_drink_store.db'));
@@ -223,9 +250,27 @@ class _CratesPageState extends State<CratesPage>{
  Expanded(child:FutureBuilder(future:StoreDb.instance.crateBalances(),builder:(c,s){if(s.connectionState!=ConnectionState.done)return const Center(child:CircularProgressIndicator());if(s.hasError)return Text(s.error.toString());final rows=s.data??[];if(rows.isEmpty)return empty('No outstanding crate balances.');return ListView.separated(itemCount:rows.length,separatorBuilder:(_,__)=>const SizedBox(height:7),itemBuilder:(c,i){final r=rows[i];return Card(child:ListTile(leading:const CircleAvatar(child:Icon(Icons.inventory_2)),title:Text((r['customer_name']??'Unknown customer').toString(),style:const TextStyle(fontWeight:FontWeight.bold)),subtitle:Text(r['crate_type'].toString()+' · '+r['updated_at'].toString()),trailing:Text(r['balance'].toString()+' owed',style:const TextStyle(fontWeight:FontWeight.w900,color:Colors.orange))));});}))
  ]));
  }
-}class BookingsPage extends StatefulWidget
-class BookingsPage extends StatefulWidget{const BookingsPage({super.key});@override State<BookingsPage>createState()=>_BookingsPageState();}
-class _BookingsPageState extends State<BookingsPage>{@override Widget build(BuildContext c)=>PageShell(title:'Bookings',action:IconButton.filled(onPressed:()=>showForm(c,'New booking',[const FormFieldSpec('customer_id','Customer ID',number:true),const FormFieldSpec('required_date','Collection / delivery date (YYYY-MM-DD)'),const FormFieldSpec('total','Estimated total (₦)',number:true),const FormFieldSpec('deposit','Deposit (₦)',number:true,required:false,initial:'0'),const FormFieldSpec('notes','Items and notes')],(v)async{await StoreDb.instance.db.insert('bookings',{'customer_id':int.parse(v['customer_id']!), 'ref':'BKG-${DateTime.now().millisecondsSinceEpoch}','required_date':v['required_date'],'status':'Pending','total':double.parse(v['total']!), 'deposit':double.tryParse(v['deposit']!)??0,'notes':v['notes'],'created_at':stamp()});await StoreDb.instance.log('Booking created',v['customer_id']!);setState((){});}),icon:const Icon(Icons.add)),child:DataList(future:StoreDb.instance.rows('bookings'),emptyText:'No bookings yet.',builder:(c,r)=>Card(child:ListTile(leading:const Icon(Icons.event_available),title:Text('${r['ref']} · ${money.format(r['total'])}'),subtitle:Text('Customer #${r['customer_id']} · Due ${r['required_date']}'),trailing:PopupMenuButton<String>(onSelected:(v)async{await StoreDb.instance.db.update('bookings',{'status':v},where:'id=?',whereArgs:[r['id']]);setState((){});},itemBuilder:(_)=>['Pending','Confirmed','Ready','Collected','Cancelled'].map((v)=>PopupMenuItem(value:v,child:Text(v))).toList())))));}
+}class BookingsPage extends StatefulWidget{const BookingsPage({super.key});@override State<BookingsPage>createState()=>_BookingsPageState();}
+class _BookingsPageState extends State<BookingsPage>{
+ Future<void> createBooking(BuildContext c)async{
+  final customers=await StoreDb.instance.rows('customers');final products=await StoreDb.instance.rows('products',where:'archived=0');if(!c.mounted)return;
+  if(customers.isEmpty||products.isEmpty){ScaffoldMessenger.of(c).showSnackBar(const SnackBar(content:Text('Add at least one customer and one product first.')));return;}
+  int customerId=customers.first['id'] as int,productId=products.first['id'] as int;String unit='crate';final qty=TextEditingController(text:'1'),price=TextEditingController(text:(products.first['crate_price'] as num).toString()),date=TextEditingController(text:dayKey()),deposit=TextEditingController(text:'0'),notes=TextEditingController();
+  await showDialog(context:c,builder:(ctx)=>StatefulBuilder(builder:(ctx,setD)=>AlertDialog(title:const Text('New booking'),content:SizedBox(width:420,child:SingleChildScrollView(child:Column(mainAxisSize:MainAxisSize.min,children:[
+   DropdownButtonFormField<int>(value:customerId,decoration:const InputDecoration(labelText:'Customer'),items:customers.map((x)=>DropdownMenuItem(value:x['id'] as int,child:Text(x['name'].toString()))).toList(),onChanged:(v)=>setD(()=>customerId=v!)),
+   DropdownButtonFormField<int>(value:productId,decoration:const InputDecoration(labelText:'Product'),items:products.map((x)=>DropdownMenuItem(value:x['id'] as int,child:Text(x['name'].toString()))).toList(),onChanged:(v){setD(()=>productId=v!);price.text=products.firstWhere((x)=>x['id']==v)['crate_price'].toString();}),
+   DropdownButtonFormField<String>(value:unit,decoration:const InputDecoration(labelText:'Unit'),items:const ['bottle','pack','crate'].map((x)=>DropdownMenuItem(value:x,child:Text(x))).toList(),onChanged:(v)=>unit=v??'crate'),
+   TextField(controller:qty,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Quantity')),
+   TextField(controller:price,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Unit price (₦)')),
+   TextField(controller:date,decoration:const InputDecoration(labelText:'Required date (YYYY-MM-DD)')),
+   TextField(controller:deposit,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Deposit received (₦)')),
+   TextField(controller:notes,decoration:const InputDecoration(labelText:'Notes'))
+  ]))),actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('Cancel')),FilledButton(onPressed:()async{try{final q=double.parse(qty.text),p=double.parse(price.text),d=double.parse(deposit.text);final total=q*p;if(d<0||d>total)throw Exception('Deposit cannot exceed booking total.');final ref='BKG-'+DateTime.now().millisecondsSinceEpoch.toString();final id=await StoreDb.instance.db.insert('bookings',{'customer_id':customerId,'ref':ref,'required_date':date.text,'status':'Pending','total':total,'deposit':d,'notes':notes.text,'created_at':stamp()});await StoreDb.instance.db.insert('booking_items',{'booking_id':id,'product_id':productId,'qty':q,'unit':unit,'unit_price':p});if(ctx.mounted)Navigator.pop(ctx);if(c.mounted)setState((){});}catch(e){if(ctx.mounted)ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content:Text(e.toString())));}},child:const Text('Save booking'))]));
+  qty.dispose();price.dispose();date.dispose();deposit.dispose();notes.dispose();
+ }
+ @override Widget build(BuildContext c)=>PageShell(title:'Bookings',action:FilledButton.icon(onPressed:()=>createBooking(c),icon:const Icon(Icons.add),label:const Text('New booking')),child:DataList(future:StoreDb.instance.rows('bookings'),emptyText:'No bookings yet.',builder:(c,r)=>Card(child:ListTile(leading:const Icon(Icons.event_available),title:Text(r['ref'].toString()+' · '+money.format(r['total'])),subtitle:Text('Customer #'+r['customer_id'].toString()+' · Due '+r['required_date'].toString()+' · Deposit '+money.format(r['deposit'])),trailing:PopupMenuButton<String>(onSelected:(v)async{try{if(v=='Collected'){await StoreDb.instance.fulfillBooking(r['id'] as int);}else{await StoreDb.instance.db.update('bookings',{'status':v},where:'id=?',whereArgs:[r['id']]);}if(c.mounted)setState((){});}catch(e){if(c.mounted)ScaffoldMessenger.of(c).showSnackBar(SnackBar(content:Text(e.toString())));}},itemBuilder:(_)=>['Pending','Confirmed','Ready','Collected','Cancelled'].map((v)=>PopupMenuItem(value:v,child:Text(v))).toList())))));
+ }
+}
 class RequestsPage extends StatefulWidget{const RequestsPage({super.key});@override State<RequestsPage>createState()=>_RequestsPageState();}
 class _RequestsPageState extends State<RequestsPage>{@override Widget build(BuildContext c)=>PageShell(title:'Customer requests',action:IconButton.filled(onPressed:()=>showForm(c,'New customer request',[const FormFieldSpec('customer_id','Customer ID',number:true),const FormFieldSpec('required_date','Required date (YYYY-MM-DD)',required:false),const FormFieldSpec('items','Requested drinks and quantities'),const FormFieldSpec('notes','Notes',required:false)],(v)async{await StoreDb.instance.db.insert('requests',{'customer_id':int.parse(v['customer_id']!),'ref':'REQ-${DateTime.now().millisecondsSinceEpoch}','required_date':v['required_date'],'status':'Pending','notes':'${v['items']} ${v['notes']}','created_at':stamp()});await StoreDb.instance.log('Request created',v['customer_id']!);setState((){});}),icon:const Icon(Icons.add)),child:DataList(future:StoreDb.instance.rows('requests'),emptyText:'No requests recorded.',builder:(c,r)=>Card(child:ListTile(leading:const Icon(Icons.assignment_outlined),title:Text('${r['ref']} · Customer #${r['customer_id']}'),subtitle:Text('${r['notes']}'),trailing:PopupMenuButton<String>(onSelected:(v)async{await StoreDb.instance.db.update('requests',{'status':v},where:'id=?',whereArgs:[r['id']]);setState((){});},itemBuilder:(_)=>['Pending','Approved','Rejected','Converted'].map((v)=>PopupMenuItem(value:v,child:Text(v))).toList())))));}
 class DebtsPage extends StatefulWidget{const DebtsPage({super.key});@override State<DebtsPage>createState()=>_DebtsPageState();}
