@@ -108,7 +108,7 @@ class StoreDb {
   Future<List<Map<String,Object?>>> rows(String table,{String? where,List<Object?>? args,String order='id DESC'}) => db.query(table,where:where,whereArgs:args,orderBy:order);
   Future<int> addCustomer(Map<String,Object?> v) async { final id=await db.insert('customers',{...v,'created_at':stamp()}); await log('Customer created',v['name'].toString()); return id; }
   Future<void> updateCustomer(int id,Map<String,Object?> v) async {await db.update('customers',v,where:'id=?',whereArgs:[id]);await log('Customer updated',v['name']?.toString()??'#$id');}
-  Future<List<Map<String,Object?>>> paymentHistory(int customerId) async => db.rawQuery('SELECT p.*,s.ref sale_ref FROM payments p LEFT JOIN sales s ON s.id=p.sale_id WHERE p.customer_id=? ORDER BY p.id DESC',[customerId]);
+  Future<List<Map<String,Object?>>> paymentHistory(int customerId) async => db.rawQuery("SELECT p.id,p.amount,p.method,p.reference,p.created_at,p.note,s.ref sale_ref,'Sale payment' source FROM payments p LEFT JOIN sales s ON s.id=p.sale_id WHERE p.customer_id=? UNION ALL SELECT bp.id,bp.amount,bp.method,bp.reference,bp.created_at,bp.note,b.ref sale_ref,'Booking deposit' source FROM booking_payments bp JOIN bookings b ON b.id=bp.booking_id WHERE b.customer_id=? AND b.status NOT IN ('Fulfilled','Collected') UNION ALL SELECT r.id,-r.amount,'Refund','REF-'||r.id,r.created_at,r.reason,s.ref sale_ref,'Refund' source FROM refunds r JOIN sales s ON s.id=r.sale_id WHERE s.customer_id=? ORDER BY created_at DESC",[customerId,customerId,customerId]);
   Future<double> stockValuation() async {final r=await db.rawQuery('SELECT COALESCE(SUM(stock_bottles*cost_price),0) value FROM products WHERE archived=0');return (r.first['value'] as num).toDouble();}
   Future<int> addSupplier(Map<String,Object?> v) async => db.insert('suppliers',{...v,'created_at':stamp()});
   Future<void> recordPurchase({required int productId,required int qtyBottles,required double costPerBottle,int? supplierId,double? paidAmount,String? note}) async {
@@ -237,7 +237,7 @@ class StoreDb {
     });
   }
   Future<List<Map<String,Object?>>> crateBalances() async => db.rawQuery("SELECT c.id customer_id,c.name customer_name,l.crate_type,SUM(CASE WHEN lower(l.kind) IN ('issued','owed') THEN l.qty WHEN lower(l.kind) IN ('returned','settled') THEN -l.qty ELSE 0 END) balance,MAX(l.created_at) updated_at FROM crate_ledger l LEFT JOIN customers c ON c.id=l.customer_id GROUP BY l.customer_id,lower(l.crate_type) HAVING balance>0 ORDER BY c.name,l.crate_type");
-  Future<List<Map<String,Object?>>> customerStatement(int customerId) async => db.rawQuery("SELECT s.id,s.ref,s.total,s.paid,s.balance,s.status,s.created_at FROM sales s WHERE s.customer_id=? ORDER BY s.id DESC",[customerId]);
+  Future<List<Map<String,Object?>>> customerStatement(int customerId) async => db.rawQuery("SELECT s.id,s.ref,s.total,s.paid,s.balance,s.status,s.created_at,'Sale' kind FROM sales s WHERE s.customer_id=? UNION ALL SELECT b.id,b.ref,b.total,b.deposit paid,b.total-b.deposit balance,b.status,b.created_at,'Booking' kind FROM bookings b WHERE b.customer_id=? AND b.status NOT IN ('Fulfilled','Collected') ORDER BY created_at DESC",[customerId,customerId]);
   Future<void> fulfillBooking(int bookingId) async {
     await db.transaction((txn) async {
       final booking=(await txn.query('bookings',where:'id=?',whereArgs:[bookingId],limit:1)).first;
@@ -500,10 +500,10 @@ class _CustomerProfilePageState extends State<CustomerProfilePage>{
    FutureBuilder<List<Map<String,Object?>>>(future:StoreDb.instance.customerStatement(id),builder:(ctx,s){
     if(s.connectionState!=ConnectionState.done)return const LinearProgressIndicator();
     final rows=s.data??[];
-    return Column(children:rows.map((r)=>Card(child:ListTile(title:Text(r['ref'].toString()+' · '+money.format(r['total'])),subtitle:Text('Paid '+money.format(r['paid'])+' · Balance '+money.format(r['balance']))))).toList());
+    return Column(children:rows.map((r)=>Card(child:ListTile(title:Text('${r['kind']??'Sale'} · '+r['ref'].toString()+' · '+money.format(r['total'])),subtitle:Text('Paid '+money.format(r['paid'])+' · Balance '+money.format(r['balance']))))).toList());
    }),
    const Padding(padding:EdgeInsets.only(top:18,bottom:8),child:Text('Payment history',style:TextStyle(fontWeight:FontWeight.bold,fontSize:17))),
-   FutureBuilder<List<Map<String,Object?>>>(future:StoreDb.instance.paymentHistory(id),builder:(ctx,s){if(s.connectionState!=ConnectionState.done)return const LinearProgressIndicator();final rows=s.data??[];if(rows.isEmpty)return const Text('No payments recorded.');return Column(children:rows.map((r)=>Card(child:ListTile(leading:const Icon(Icons.payments),title:Text(money.format(r['amount'])),subtitle:Text('${r['sale_ref']??'Payment'} · ${r['method']} · ${r['created_at']}')))).toList());}),
+   FutureBuilder<List<Map<String,Object?>>>(future:StoreDb.instance.paymentHistory(id),builder:(ctx,s){if(s.connectionState!=ConnectionState.done)return const LinearProgressIndicator();final rows=s.data??[];if(rows.isEmpty)return const Text('No payments recorded.');return Column(children:rows.map((r)=>Card(child:ListTile(leading:const Icon(Icons.payments),title:Text(money.format(r['amount'])),subtitle:Text('${r['sale_ref']??'Payment'} · ${r['source']??'Payment'} · ${r['method']} · ${r['created_at']}')))).toList());}),
    FutureBuilder<List<Map<String,Object?>>>(future:StoreDb.instance.db.rawQuery("SELECT crate_type,SUM(CASE WHEN lower(kind) IN ('issued','owed') THEN qty WHEN lower(kind) IN ('returned','settled') THEN -qty ELSE 0 END) balance FROM crate_ledger WHERE customer_id=? GROUP BY lower(crate_type) HAVING balance>0",[id]),builder:(ctx,s){
     final rows=s.data??[];
     return Column(children:rows.map((r)=>ListTile(title:Text(r['crate_type'].toString()),trailing:Text(r['balance'].toString()+' owed'))).toList());
