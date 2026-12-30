@@ -482,15 +482,18 @@ class _InventoryPageState extends State<InventoryPage> {
  }
  Future<void> addSupplier() async {await showForm(context,'Add supplier',[const FormFieldSpec('name','Supplier name'),const FormFieldSpec('phone','Phone',required:false),const FormFieldSpec('address','Address',required:false),const FormFieldSpec('notes','Notes',required:false)],(v)async{await StoreDb.instance.addSupplier(v);});}
  Future<void> stockDialog({required bool damaged}) async {
-  final products=await StoreDb.instance.rows('products',where:'archived=0');if(!mounted||products.isEmpty)return;
-  int productId=products.first['id'] as int;final qty=TextEditingController(text:'1');final cost=TextEditingController(text:(products.first['cost_price'] as num).toString());final reason=TextEditingController();final note=TextEditingController();
-  await showDialog(context:context,builder:(ctx)=>StatefulBuilder(builder:(ctx,setD)=>AlertDialog(title:Text(damaged?'Record damaged stock':'Record stock purchase'),content:SizedBox(width:420,child:SingleChildScrollView(child:Column(mainAxisSize:MainAxisSize.min,children:[
-   DropdownButtonFormField<int>(value:productId,decoration:const InputDecoration(labelText:'Product'),items:products.map((x)=>DropdownMenuItem(value:x['id'] as int,child:Text(x['name'].toString()))).toList(),onChanged:(v){if(v!=null)setD(()=>productId=v);}),
+  final products=await StoreDb.instance.rows('products',where:'archived=0');final suppliers=damaged?<Map<String,Object?>>[]:await StoreDb.instance.rows('suppliers');
+  if(!mounted||products.isEmpty)return;
+  int productId=products.first['id'] as int;int? supplierId=suppliers.isEmpty?null:suppliers.first['id'] as int;
+  final qty=TextEditingController(text:'1');final cost=TextEditingController(text:(products.first['cost_price'] as num).toString());final reason=TextEditingController();final note=TextEditingController();
+  await showDialog(context:context,builder:(ctx)=>StatefulBuilder(builder:(ctx,setD)=>AlertDialog(title:Text(damaged?'Record damaged / expired stock':'Record stock purchase'),content:SizedBox(width:420,child:SingleChildScrollView(child:Column(mainAxisSize:MainAxisSize.min,children:[
+   DropdownButtonFormField<int>(value:productId,decoration:const InputDecoration(labelText:'Product'),items:products.map((x)=>DropdownMenuItem(value:x['id'] as int,child:Text(x['name'].toString()))).toList(),onChanged:(v){if(v!=null)setD(()=>{productId=v,cost.text=products.firstWhere((x)=>x['id']==v)['cost_price'].toString()});}),
+   if(!damaged&&suppliers.isNotEmpty)DropdownButtonFormField<int?>(value:supplierId,decoration:const InputDecoration(labelText:'Supplier'),items:[const DropdownMenuItem<int?>(value:null,child:Text('No supplier selected')),...suppliers.map((x)=>DropdownMenuItem<int?>(value:x['id'] as int,child:Text(x['name'].toString())))],onChanged:(v)=>setD(()=>supplierId=v)),
    TextField(controller:qty,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Quantity in bottles')),
    if(!damaged)TextField(controller:cost,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Cost per bottle')),
-   if(damaged)TextField(controller:reason,decoration:const InputDecoration(labelText:'Damage reason')),
+   if(damaged)TextField(controller:reason,decoration:const InputDecoration(labelText:'Damage / expiry reason')),
    TextField(controller:note,decoration:const InputDecoration(labelText:'Notes (optional)'))
-  ]))),actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('Cancel')),FilledButton(onPressed:()async{try{final q=int.parse(qty.text);if(damaged){await StoreDb.instance.recordDamagedStock(productId,q,reason.text,note.text);}else{await StoreDb.instance.recordPurchase(productId:productId,qtyBottles:q,costPerBottle:double.parse(cost.text),note:note.text);}if(ctx.mounted)Navigator.pop(ctx);if(mounted)setState((){});}catch(e){if(ctx.mounted)ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content:Text(e.toString())));}},child:const Text('Save'))])));
+  ]))),actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('Cancel')),FilledButton(onPressed:()async{try{final q=int.parse(qty.text);if(damaged){await StoreDb.instance.recordDamagedStock(productId,q,reason.text,note.text);}else{await StoreDb.instance.recordPurchase(productId:productId,qtyBottles:q,costPerBottle:double.parse(cost.text),supplierId:supplierId,note:note.text);}if(ctx.mounted)Navigator.pop(ctx);if(mounted)setState((){});}catch(e){if(ctx.mounted)ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content:Text(e.toString())));}},child:const Text('Save'))])));
   qty.dispose();cost.dispose();reason.dispose();note.dispose();
  }
  Future<void> move(Map<String,Object?> product,bool receive) async {
