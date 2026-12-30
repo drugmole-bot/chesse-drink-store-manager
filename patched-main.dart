@@ -157,6 +157,76 @@ class StoreDb {
     try {final tables=await candidate.rawQuery("SELECT name FROM sqlite_master WHERE type='table'");final names=tables.map((r)=>r['name'].toString()).toSet();for(final required in ['customers','products','sales','crate_ledger','bookings','requests']){if(!names.contains(required))throw Exception('This is not a valid CHESSE backup.');}} finally {await candidate.close();}
     final root=await getApplicationDocumentsDirectory();final target=File(p.join(root.path,'CHESSE Drink Store Manager','chesse_drink_store.db'));await _db?.close();_db=null;await File(sourcePath).copy(target.path);await init();await log('Database restored','Backup imported');
   }
+
+  Future<Map<String,double>> financialReport({DateTime? from,DateTime? to}) async {
+    final start=from==null?null:DateFormat('yyyy-MM-dd').format(from);
+    final end=to==null?null:DateFormat('yyyy-MM-dd').format(to.add(const Duration(days:1)));
+    final where=start==null?'status != ?':'substr(created_at,1,10) >= ? AND substr(created_at,1,10) < ? AND status != ?';
+    final args=start==null?['reversed']:[start,end!,'reversed'];
+    final sales=await db.rawQuery('SELECT COALESCE(SUM(total),0) total,COALESCE(SUM(paid),0) paid,COALESCE(SUM(balance),0) debt,COUNT(*) count FROM sales WHERE $where',args);
+    final costWhere=start==null?'s.status != ?':'substr(s.created_at,1,10) >= ? AND substr(s.created_at,1,10) < ? AND s.status != ?';
+    final cost=await db.rawQuery('SELECT COALESCE(SUM(i.cost_total),0) cost FROM sale_items i JOIN sales s ON s.id=i.sale_id WHERE $costWhere',args);
+    final expenseWhere=start==null?'1=1':'substr(created_at,1,10) >= ? AND substr(created_at,1,10) < ?';
+    final expenseArgs=start==null?[]:[start,end!];
+    final expense=await db.rawQuery('SELECT COALESCE(SUM(amount),0) amount FROM expenses WHERE $expenseWhere',expenseArgs);
+    final total=(sales.first['total'] as num).toDouble();
+    final paid=(sales.first['paid'] as num).toDouble();
+    final debt=(sales.first['debt'] as num).toDouble();
+    final cogs=(cost.first['cost'] as num).toDouble();
+    final expenses=(expense.first['amount'] as num).toDouble();
+    return {'sales':total,'paid':paid,'debt':debt,'cost':cogs,'expenses':expenses,'grossProfit':total-cogs,'netProfit':total-cogs-expenses,'count':(sales.first['count'] as num).toDouble()};
+  }
+  Future<String> exportFinancialCsv({DateTime? from,DateTime? to}) async {
+    final report=await financialReport(from:from,to:to);
+    String cell(String value)=>'"'+value.replaceAll('"','""')+'"';
+    final rows=<List<String>>[
+      ['Metric','Amount'],
+      ['Sales',report['sales'].toString()],
+      ['Cash received',report['paid'].toString()],
+      ['Outstanding debt',report['debt'].toString()],
+      ['Cost of goods sold',report['cost'].toString()],
+      ['Gross profit',report['grossProfit'].toString()],
+      ['Expenses',report['expenses'].toString()],
+      ['Net profit',report['netProfit'].toString()],
+      ['Transactions',report['count'].toString()],
+      ['Generated',stamp()],
+    ];
+    final csv=rows.map((r)=>r.map(cell).join(',')).join('\n');
+    final root=await getApplicationDocumentsDirectory();
+    final dir=Directory(p.join(root.path,'CHESSE Drink Store Manager','Exported Reports'));
+    await dir.create(recursive:true);
+    final file=File(p.join(dir.path,'financial_report_${DateTime.now().millisecondsSinceEpoch}.csv'));
+    await file.writeAsString(csv,flush:true);
+    await log('Report exported',file.path);
+    return file.path;
+  }
+  Future<void> convertRequestToBooking(int requestId) async {
+    await db.transaction((txn) async {
+      final request=(await txn.query('requests',where:'id=?',whereArgs:[requestId],limit:1)).first;
+      if(request['status']=='Converted') throw Exception('This request has already been converted.');
+      if(request['status']=='Rejected') throw Exception('Rejected requests cannot be converted.');
+      final items=await txn.query('request_items',where:'request_id=?',whereArgs:[requestId]);
+      if(items.isEmpty) throw Exception('This request has no product lines.');
+      final customerId=request['customer_id'] as int;
+      final ref='BKG-REQ-'+request['id'].toString()+'-'+DateTime.now().millisecondsSinceEpoch.toString();
+      double total=0;
+      final resolved=<Map<String,Object?>>[];
+      for(final item in items){
+        final matches=await txn.query('products',where:'lower(name)=lower(?) AND archived=0',whereArgs:[item['product_name']],limit:1);
+        if(matches.isEmpty) throw Exception('Add "${item['product_name']}" to inventory before converting this request.');
+        final product=matches.first;
+        final unit=(item['unit']??'crate').toString().toLowerCase();
+        final price=unit=='crate'?(product['crate_price'] as num).toDouble():unit=='pack'?(product['sell_price'] as num).toDouble()*(product['bottles_per_pack'] as num).toDouble():(product['sell_price'] as num).toDouble();
+        final line=(item['qty'] as num).toDouble()*price;
+        total+=line;
+        resolved.add({'product_id':product['id'],'qty':item['qty'],'unit':unit,'unit_price':price});
+      }
+      final bookingId=await txn.insert('bookings',{'customer_id':customerId,'ref':ref,'required_date':request['required_date']??dayKey(),'status':'Pending','total':total,'deposit':0,'notes':'Converted from request ${request['ref']}','created_at':stamp()});
+      for(final item in resolved){await txn.insert('booking_items',{'booking_id':bookingId,...item});}
+      await txn.update('requests',{'status':'Converted'},where:'id=?',whereArgs:[requestId]);
+      await txn.insert('activity',{'action':'Request converted to booking','details':'${request['ref']} → $ref','created_at':stamp()});
+    });
+  }
   Future<void> backup() async {
     final root=await getApplicationDocumentsDirectory(); final source=File(p.join(root.path,'CHESSE Drink Store Manager','chesse_drink_store.db'));
     final dir=Directory(p.join(root.path,'CHESSE Drink Store Manager','Recovery Backups')); await dir.create(recursive:true);
@@ -337,7 +407,9 @@ class _BookingsPageState extends State<BookingsPage> {
 class RequestsPage extends StatefulWidget {const RequestsPage({super.key});@override State<RequestsPage> createState()=>_RequestsPageState();}
 class _RequestsPageState extends State<RequestsPage> {
  Future<void> addRequest(BuildContext c) async {
-  final customers=await StoreDb.instance.rows('customers');if(!c.mounted)return;if(customers.isEmpty){ScaffoldMessenger.of(c).showSnackBar(const SnackBar(content:Text('Add a customer first.')));return;}
+  final customers=await StoreDb.instance.rows('customers');
+  if(!c.mounted)return;
+  if(customers.isEmpty){ScaffoldMessenger.of(c).showSnackBar(const SnackBar(content:Text('Add a customer first.')));return;}
   await showForm(c,'Product request',[const FormFieldSpec('customer_id','Customer ID',number:true),const FormFieldSpec('product_name','Product requested'),const FormFieldSpec('qty','Quantity',number:true),const FormFieldSpec('unit','Unit',initial:'crate'),const FormFieldSpec('required_date','Required date',required:false),const FormFieldSpec('notes','Notes',required:false)],(v)async{
    final q=double.parse(v['qty']!);if(q<=0)throw Exception('Quantity must be positive.');
    final id=await StoreDb.instance.db.insert('requests',{'customer_id':int.parse(v['customer_id']!),'ref':'REQ-'+DateTime.now().millisecondsSinceEpoch.toString(),'required_date':v['required_date'],'status':'Pending','notes':v['notes'],'created_at':stamp()});
@@ -345,7 +417,7 @@ class _RequestsPageState extends State<RequestsPage> {
    if(mounted)setState((){});
   });
  }
- @override Widget build(BuildContext c)=>PageShell(title:'Customer requests',action:IconButton.filled(onPressed:()=>addRequest(c),icon:const Icon(Icons.add)),child:DataList(future:StoreDb.instance.rows('requests'),emptyText:'No requests.',builder:(ctx,r)=>Card(child:ListTile(title:Text(r['ref'].toString()+' · Customer #'+r['customer_id'].toString()),subtitle:Text((r['notes']??'').toString()),trailing:PopupMenuButton<String>(onSelected:(v)async{await StoreDb.instance.db.update('requests',{'status':v},where:'id=?',whereArgs:[r['id']]);if(mounted)setState((){});},itemBuilder:(_)=>['Pending','Approved','Rejected','Converted'].map((v)=>PopupMenuItem(value:v,child:Text(v))).toList())))));
+ @override Widget build(BuildContext c)=>PageShell(title:'Customer requests',action:IconButton.filled(onPressed:()=>addRequest(c),icon:const Icon(Icons.add)),child:DataList(future:StoreDb.instance.rows('requests'),emptyText:'No requests.',builder:(ctx,r)=>Card(child:ListTile(title:Text(r['ref'].toString()+' · Customer #'+r['customer_id'].toString()),subtitle:Text((r['notes']??'').toString()),trailing:PopupMenuButton<String>(onSelected:(v)async{try{if(v=='Convert to booking'){await StoreDb.instance.convertRequestToBooking(r['id'] as int);}else{await StoreDb.instance.db.update('requests',{'status':v},where:'id=?',whereArgs:[r['id']]);}if(mounted)setState((){});}catch(e){if(ctx.mounted)ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content:Text(e.toString())));}},itemBuilder:(_)=>['Pending','Approved','Rejected','Convert to booking'].map((v)=>PopupMenuItem(value:v,child:Text(v))).toList())))));
 }
 
 class DebtsPage extends StatefulWidget {
@@ -402,28 +474,62 @@ class ReportsPage extends StatefulWidget {
  @override State<ReportsPage> createState()=>_ReportsPageState();
 }
 class _ReportsPageState extends State<ReportsPage> {
- Map<String,double> data={};
- @override void initState(){super.initState();load();}
- Future<void> load()async{
-  final v=await StoreDb.instance.summary();
-  if(mounted)setState(()=>data=v);
- }
- @override Widget build(BuildContext c) {
-  return PageShell(title:'Reports',action:IconButton(onPressed:load,icon:const Icon(Icons.refresh)),child:ListView(children:[
-   Card(child:Padding(padding:const EdgeInsets.all(16),child:Column(children:[
-    reportRow('Sales',money.format(data['sales']??0)),
-    reportRow('Cash received',money.format(data['paid']??0)),
-    reportRow('Money owed',money.format(data['debt']??0)),
-    reportRow('Crates owed',(data['crateDebt']??0).toInt().toString()),
-    reportRow('Expenses',money.format(data['expenses']??0))
-   ]))),
-   Card(child:ListTile(leading:const Icon(Icons.backup),title:const Text('Create backup'),onTap:()async{
-    await StoreDb.instance.backup();
-    if(c.mounted)ScaffoldMessenger.of(c).showSnackBar(const SnackBar(content:Text('Backup saved.')));
-   })),
-   Card(child:ListTile(leading:const Icon(Icons.history),title:const Text('Activity history'),onTap:()=>Navigator.push(c,MaterialPageRoute(builder:(_)=>const ActivityPage()))))
-  ]));
- }
+  DateTime? from;
+  DateTime? to;
+  Map<String,double> data={};
+  bool loading=true;
+  @override void initState(){super.initState();load();}
+  Future<void> load() async {
+    setState(()=>loading=true);
+    final value=await StoreDb.instance.financialReport(from:from,to:to);
+    if(mounted)setState(()=>{data=value,loading=false});
+  }
+  Future<void> chooseFrom() async {
+    final value=await showDatePicker(context:context,initialDate:from??DateTime.now(),firstDate:DateTime(2020),lastDate:DateTime(2100));
+    if(value!=null){setState(()=>from=value);await load();}
+  }
+  Future<void> chooseTo() async {
+    final value=await showDatePicker(context:context,initialDate:to??DateTime.now(),firstDate:DateTime(2020),lastDate:DateTime(2100));
+    if(value!=null){setState(()=>to=value);await load();}
+  }
+  Future<void> export() async {
+    try {
+      final path=await StoreDb.instance.exportFinancialCsv(from:from,to:to);
+      if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text('CSV saved: $path')));
+    } catch(e){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(e.toString())));}
+  }
+  Widget metric(String label,String value)=>Padding(padding:const EdgeInsets.symmetric(vertical:7),child:Row(children:[Expanded(child:Text(label)),Text(value,style:const TextStyle(fontWeight:FontWeight.w700))]));
+  @override Widget build(BuildContext c) {
+    final range=from==null&&to==null?'All time':'${from==null?'Beginning':dayKey(from)} – ${to==null?'Today':dayKey(to)}';
+    return PageShell(title:'Reports',action:IconButton(onPressed:load,icon:const Icon(Icons.refresh)),child:ListView(padding:const EdgeInsets.all(12),children:[
+      Card(child:Padding(padding:const EdgeInsets.all(12),child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
+        const Text('Reporting period',style:TextStyle(fontWeight:FontWeight.bold)),
+        const SizedBox(height:8),
+        Wrap(spacing:8,runSpacing:8,children:[
+          OutlinedButton(onPressed:(){final n=DateTime.now();setState(()=>{from=DateTime(n.year,n.month,n.day),to=n});load();},child:const Text('Today')),
+          OutlinedButton(onPressed:(){final n=DateTime.now();setState(()=>{from=n.subtract(const Duration(days:6)),to=n});load();},child:const Text('7 days')),
+          OutlinedButton(onPressed:(){final n=DateTime.now();setState(()=>{from=DateTime(n.year,n.month,1),to=n});load();},child:const Text('This month')),
+          OutlinedButton(onPressed:(){setState(()=>{from=null,to=null});load();},child:const Text('All time')),
+        ]),
+        Row(children:[Expanded(child:TextButton(onPressed:chooseFrom,child:Text('From: ${from==null?'Any date':dayKey(from)}'))),Expanded(child:TextButton(onPressed:chooseTo,child:Text('To: ${to==null?'Today':dayKey(to)}')))]),
+        Text(range,style:const TextStyle(color:Colors.grey,fontSize:12))
+      ]))),
+      Card(child:Padding(padding:const EdgeInsets.all(16),child:loading?const Center(child:CircularProgressIndicator()):Column(children:[
+        metric('Sales',money.format(data['sales']??0)),
+        metric('Cash received',money.format(data['paid']??0)),
+        metric('Outstanding debt',money.format(data['debt']??0)),
+        metric('Cost of goods sold',money.format(data['cost']??0)),
+        metric('Gross profit',money.format(data['grossProfit']??0)),
+        metric('Expenses',money.format(data['expenses']??0)),
+        const Divider(),
+        metric('Net profit',money.format(data['netProfit']??0)),
+        metric('Transactions',(data['count']??0).toInt().toString()),
+      ]))),
+      Card(child:ListTile(leading:const Icon(Icons.file_download),title:const Text('Export financial report (CSV)'),subtitle:const Text('Saved in Documents / CHESSE Drink Store Manager / Exported Reports'),onTap:export)),
+      Card(child:ListTile(leading:const Icon(Icons.backup),title:const Text('Create backup'),onTap:()async{await StoreDb.instance.backup();if(c.mounted)ScaffoldMessenger.of(c).showSnackBar(const SnackBar(content:Text('Backup saved.')));})),
+      Card(child:ListTile(leading:const Icon(Icons.history),title:const Text('Activity history'),onTap:()=>Navigator.push(c,MaterialPageRoute(builder:(_)=>const ActivityPage()))))
+    ]));
+  }
 }
 Widget reportRow(String a,String b) {
  return Padding(padding:const EdgeInsets.symmetric(vertical:6),child:Row(children:[
