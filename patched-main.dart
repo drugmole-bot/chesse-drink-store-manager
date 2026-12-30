@@ -347,32 +347,89 @@ class _RequestsPageState extends State<RequestsPage> {
  }
  @override Widget build(BuildContext c)=>PageShell(title:'Customer requests',action:IconButton.filled(onPressed:()=>addRequest(c),icon:const Icon(Icons.add)),child:DataList(future:StoreDb.instance.rows('requests'),emptyText:'No requests.',builder:(ctx,r)=>Card(child:ListTile(title:Text(r['ref'].toString()+' · Customer #'+r['customer_id'].toString()),subtitle:Text((r['notes']??'').toString()),trailing:PopupMenuButton<String>(onSelected:(v)async{await StoreDb.instance.db.update('requests',{'status':v},where:'id=?',whereArgs:[r['id']]);if(mounted)setState((){});},itemBuilder:(_)=>['Pending','Approved','Rejected','Converted'].map((v)=>PopupMenuItem(value:v,child:Text(v))).toList())))));
 }
-class DebtsPage extends StatefulWidget {const DebtsPage({super.key});@override State<DebtsPage> createState()=>_DebtsPageState();}
+
+class DebtsPage extends StatefulWidget {
+ const DebtsPage({super.key});
+ @override State<DebtsPage> createState()=>_DebtsPageState();
+}
 class _DebtsPageState extends State<DebtsPage> {
- @override Widget build(BuildContext c)=>PageShell(title:'Customer debts',child:DataList(future:StoreDb.instance.rows('sales',where:'balance>0 AND status!=?',args:['reversed']),emptyText:'No debts.',builder:(ctx,r)=>Card(child:ListTile(title:Text(r['ref'].toString()+' · '+money.format(r['balance'])),subtitle:Text('Customer #'+r['customer_id'].toString()),trailing:IconButton(icon:const Icon(Icons.add_card),onPressed:()=>showForm(ctx,'Receive repayment',[const FormFieldSpec('amount','Amount',number:true),const FormFieldSpec('method','Method',initial:'Cash')],(v)async{await StoreDb.instance.addPayment(r['id'] as int,r['customer_id'] as int?,double.parse(v['amount']!),v['method']!);if(mounted)setState((){});}))))));
+ @override Widget build(BuildContext c) {
+  return PageShell(title:'Customer debts',child:DataList(
+   future:StoreDb.instance.rows('sales',where:'balance>0 AND status!=?',args:['reversed']),
+   emptyText:'No outstanding debts.',
+   builder:(ctx,r)=>Card(child:ListTile(
+    title:Text(r['ref'].toString()+' · '+money.format(r['balance'])),
+    subtitle:Text('Customer #'+r['customer_id'].toString()),
+    trailing:IconButton(icon:const Icon(Icons.add_card),onPressed:(){
+     showForm(ctx,'Receive repayment',[
+      const FormFieldSpec('amount','Amount received',number:true),
+      const FormFieldSpec('method','Method',initial:'Cash')
+     ],(v)async{
+      await StoreDb.instance.addPayment(r['id'] as int,r['customer_id'] as int?,double.parse(v['amount']!),v['method']!);
+      if(mounted)setState((){});
+     });
+    })
+   ))
+  ));
  }
 }
-class ExpensesPage extends StatefulWidget {const ExpensesPage({super.key});@override State<ExpensesPage> createState()=>_ExpensesPageState();}
+class ExpensesPage extends StatefulWidget {
+ const ExpensesPage({super.key});
+ @override State<ExpensesPage> createState()=>_ExpensesPageState();
+}
 class _ExpensesPageState extends State<ExpensesPage> {
- @override Widget build(BuildContext c)=>PageShell(title:'Expenses',action:IconButton.filled(onPressed:()=>showForm(c,'Record expense',[const FormFieldSpec('category','Category'),const FormFieldSpec('amount','Amount',number:true),const FormFieldSpec('note','Description',required:false)],(v)async{await StoreDb.instance.addExpense(v['category']!,double.parse(v['amount']!),v['note']??'');if(mounted)setState((){});}),icon:const Icon(Icons.add)),child:DataList(future:StoreDb.instance.rows('expenses'),emptyText:'No expenses.',builder:(ctx,r)=>Card(child:ListTile(title:Text(r['category'].toString()+' · '+money.format(r['amount'])),subtitle:Text((r['note']??'').toString())))));
+ @override Widget build(BuildContext c) {
+  return PageShell(title:'Expenses',
+   action:IconButton.filled(onPressed:(){
+    showForm(c,'Record expense',[
+     const FormFieldSpec('category','Category'),
+     const FormFieldSpec('amount','Amount',number:true),
+     const FormFieldSpec('note','Description',required:false)
+    ],(v)async{
+     await StoreDb.instance.addExpense(v['category']!,double.parse(v['amount']!),v['note']??'');
+     if(mounted)setState((){});
+    });
+   },icon:const Icon(Icons.add)),
+   child:DataList(future:StoreDb.instance.rows('expenses'),emptyText:'No expenses recorded.',builder:(ctx,r)=>Card(child:ListTile(
+    title:Text(r['category'].toString()+' · '+money.format(r['amount'])),
+    subtitle:Text((r['note']??'').toString())
+   )))
+  );
  }
 }
-class ReportsPage extends StatefulWidget {const ReportsPage({super.key});@override State<ReportsPage> createState()=>_ReportsPageState();}
+class ReportsPage extends StatefulWidget {
+ const ReportsPage({super.key});
+ @override State<ReportsPage> createState()=>_ReportsPageState();
+}
 class _ReportsPageState extends State<ReportsPage> {
  Map<String,double> data={};
  @override void initState(){super.initState();load();}
- Future<void> load()async{final v=await StoreDb.instance.summary();if(mounted)setState(()=>data=v);}
- @override Widget build(BuildContext c)=>PageShell(title:'Reports',action:IconButton(onPressed:load,icon:const Icon(Icons.refresh)),child:ListView(children:[
-  Card(child:Padding(padding:const EdgeInsets.all(16),child:Column(children:[
-   reportRow('Sales',money.format(data['sales']??0)),reportRow('Cash received',money.format(data['paid']??0)),
-   reportRow('Money owed',money.format(data['debt']??0)),reportRow('Crates owed',(data['crateDebt']??0).toInt().toString()),
-   reportRow('Expenses',money.format(data['expenses']??0))
-  ]))),
-  Card(child:ListTile(leading:const Icon(Icons.backup),title:const Text('Create backup',onTap:null))),
-  Card(child:ListTile(leading:const Icon(Icons.history),title:const Text('Activity history'),onTap:()=>Navigator.push(c,MaterialPageRoute(builder:(_)=>const ActivityPage()))))
+ Future<void> load()async{
+  final v=await StoreDb.instance.summary();
+  if(mounted)setState(()=>data=v);
+ }
+ @override Widget build(BuildContext c) {
+  return PageShell(title:'Reports',action:IconButton(onPressed:load,icon:const Icon(Icons.refresh)),child:ListView(children:[
+   Card(child:Padding(padding:const EdgeInsets.all(16),child:Column(children:[
+    reportRow('Sales',money.format(data['sales']??0)),
+    reportRow('Cash received',money.format(data['paid']??0)),
+    reportRow('Money owed',money.format(data['debt']??0)),
+    reportRow('Crates owed',(data['crateDebt']??0).toInt().toString()),
+    reportRow('Expenses',money.format(data['expenses']??0))
+   ]))),
+   Card(child:ListTile(leading:const Icon(Icons.backup),title:const Text('Create backup'),onTap:()async{
+    await StoreDb.instance.backup();
+    if(c.mounted)ScaffoldMessenger.of(c).showSnackBar(const SnackBar(content:Text('Backup saved.')));
+   })),
+   Card(child:ListTile(leading:const Icon(Icons.history),title:const Text('Activity history'),onTap:()=>Navigator.push(c,MaterialPageRoute(builder:(_)=>const ActivityPage()))))
+  ]));
+ }
+}
+Widget reportRow(String a,String b) {
+ return Padding(padding:const EdgeInsets.symmetric(vertical:6),child:Row(children:[
+  Expanded(child:Text(a)),Text(b,style:const TextStyle(fontWeight:FontWeight.bold))
  ]));
 }
-Widget reportRow(String a,String b)=>Padding(padding:const EdgeInsets.symmetric(vertical:6),child:Row(children:[Expanded(child:Text(a)),Text(b,style:const TextStyle(fontWeight:FontWeight.bold))]));
 
 class ActivityPage extends StatelessWidget{const ActivityPage({super.key});@override Widget build(BuildContext c)=>Scaffold(appBar:AppBar(title:const Text('Activity history')),body:Padding(padding:const EdgeInsets.all(16),child:DataList(future:StoreDb.instance.rows('activity'),emptyText:'No activity yet.',builder:(c,r)=>Card(child:ListTile(title:Text('${r['action']}'),subtitle:Text('${r['details']} · ${r['created_at']}'))))));}
 class SettingsPage extends StatelessWidget{const SettingsPage({super.key,required this.onTheme,required this.onAccent,required this.mode,required this.accent});final ValueChanged<ThemeMode>onTheme;final ValueChanged<Color>onAccent;final ThemeMode mode;final Color accent;@override Widget build(BuildContext c)=>PageShell(title:'Settings',child:ListView(children:[Card(child:ListTile(leading:const Icon(Icons.store),title:const Text('Business profile'),subtitle:const Text('Store identity and receipt details'),onTap:()=>showForm(c,'Business profile',[const FormFieldSpec('name','Store name',initial:'My Drink Store'),const FormFieldSpec('phone','Phone',required:false),const FormFieldSpec('address','Address',required:false)],(v)async{for(final e in v.entries){await StoreDb.instance.db.insert('settings',{'key':'business_${e.key}','value':e.value},conflictAlgorithm:ConflictAlgorithm.replace);}}))),Card(child:SwitchListTile(value:mode==ThemeMode.dark,title:const Text('Dark appearance'),secondary:const Icon(Icons.dark_mode),onChanged:(v)=>onTheme(v?ThemeMode.dark:ThemeMode.light))),Card(child:ListTile(leading:const Icon(Icons.palette),title:const Text('Accent colour'),subtitle:const Text('Blue · Cyan · Purple · Green'),onTap:()=>showDialog(context:c,builder:(ctx)=>AlertDialog(title:const Text('Choose accent'),content:Wrap(spacing:12,children:[blue,cyan,Colors.deepPurple,Colors.teal,Colors.orange].map((x)=>InkWell(onTap:(){onAccent(x);Navigator.pop(ctx);},child:CircleAvatar(backgroundColor:x))).toList()))))),Card(child:ListTile(leading:const Icon(Icons.backup),title:const Text('Back up database now'),onTap:()async{await StoreDb.instance.backup();if(c.mounted)ScaffoldMessenger.of(c).showSnackBar(const SnackBar(content:Text('Local backup completed.')));})),Card(child:ListTile(leading:const Icon(Icons.restore),title:const Text('Restore database backup'),onTap:()async{try{final result=await FilePicker.platform.pickFiles(type:FileType.custom,allowedExtensions:['db']);final path=result?.files.single.path;if(path==null)return;final confirmed=await showDialog<bool>(context:c,builder:(ctx)=>AlertDialog(title:const Text('Restore backup?'),content:const Text('This replaces current data.'),actions:[TextButton(onPressed:()=>Navigator.pop(ctx,false),child:const Text('Cancel')),FilledButton(onPressed:()=>Navigator.pop(ctx,true),child:const Text('Restore'))]));if(confirmed==true){await StoreDb.instance.restoreBackup(path);if(c.mounted)ScaffoldMessenger.of(c).showSnackBar(const SnackBar(content:Text('Backup restored.')));}}catch(e){if(c.mounted)ScaffoldMessenger.of(c).showSnackBar(SnackBar(content:Text(e.toString())));}})),const Padding(padding:EdgeInsets.all(16),child:Text('CHESSE Drink Store Manager v1.0.0\nPowered by CHESSE Digital Solutions',textAlign:TextAlign.center))]));}
