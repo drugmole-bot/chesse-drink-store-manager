@@ -111,7 +111,7 @@ class StoreDb {
       final total=qtyBottles*costPerBottle;final ref='PUR-'+DateTime.now().microsecondsSinceEpoch.toString();
       final purchaseId=await txn.insert('purchases',{'supplier_id':supplierId,'ref':ref,'total':total,'paid':total,'balance':0,'status':'paid','created_at':stamp(),'note':note});
       await txn.insert('purchase_items',{'purchase_id':purchaseId,'product_id':productId,'qty_bottles':qtyBottles,'cost_per_bottle':costPerBottle,'line_total':total});
-      await txn.update('products',{'stock_bottles':(product['stock_bottles'] as int)+qtyBottles,'cost_price':costPerBottle},where:'id=?',whereArgs:[productId]);
+      final oldStock=product['stock_bottles'] as int;final oldCost=(product['cost_price'] as num).toDouble();final weightedCost=((oldStock*oldCost)+(qtyBottles*costPerBottle))/(oldStock+qtyBottles);await txn.update('products',{'stock_bottles':oldStock+qtyBottles,'cost_price':weightedCost},where:'id=?',whereArgs:[productId]);
       await txn.insert('stock_movements',{'product_id':productId,'qty_bottles':qtyBottles,'kind':'purchase','reference':ref,'created_at':stamp(),'note':note});
     });
     await log('Stock purchased','$qtyBottles bottles · ${money.format(qtyBottles*costPerBottle)}');
@@ -221,7 +221,7 @@ class StoreDb {
       if(items.isEmpty) throw Exception('This booking has no product lines.');
       final ref=booking['ref'].toString();final total=(booking['total'] as num).toDouble();final deposit=(booking['deposit'] as num).toDouble();
       if(deposit<0||deposit>total) throw Exception('Booking deposit is invalid.');
-      final saleId=await txn.insert('sales',{'ref':'FUL-'+ref,'customer_id':booking['customer_id'],'total':total,'paid':deposit,'balance':total-deposit,'status':deposit>=total?'paid':'completed','created_at':stamp(),'notes':'Fulfilled booking '+ref});
+      final saleId=await txn.insert('sales',{'ref':'FUL-'+ref,'customer_id':booking['customer_id'],'subtotal':total,'discount':0,'total':total,'paid':deposit,'balance':total-deposit,'status':deposit>=total?'paid':'completed','created_at':stamp(),'notes':'Fulfilled booking '+ref});
       for(final item in items){
         final product=(await txn.query('products',where:'id=?',whereArgs:[item['product_id']])).first;
         final unit=item['unit'];final factor=unit=='crate'?(product['bottles_per_pack'] as int)*(product['packs_per_crate'] as int):unit=='pack'?(product['bottles_per_pack'] as int):1;
@@ -285,7 +285,7 @@ class StoreDb {
     final cost=await db.rawQuery('SELECT COALESCE(SUM(i.cost_total),0) cost FROM sale_items i JOIN sales s ON s.id=i.sale_id WHERE ${[...costDateClauses,'s.status != ?'].join(' AND ')}',args);
     final expenseWhere=dateClauses.isEmpty?'1=1':dateClauses.join(' AND ');
     final expense=await db.rawQuery('SELECT COALESCE(SUM(amount),0) amount FROM expenses WHERE $expenseWhere',dateArgs);
-    final refund=await db.rawQuery('SELECT COALESCE(SUM(amount),0) amount FROM refunds WHERE ${expenseWhere}',dateArgs);
+    final refund=await db.rawQuery('SELECT COALESCE(SUM(r.amount),0) amount FROM refunds r JOIN sales s ON s.id=r.sale_id WHERE ${expenseWhere.replaceAll('created_at','r.created_at')} AND s.status!=?', [...dateArgs,'reversed']);
     final gross=(sales.first['total'] as num).toDouble();final paid=(sales.first['paid'] as num).toDouble();
     final refunds=(refund.first['amount'] as num).toDouble();final revenue=gross-refunds;final cash=paid-refunds;
     final cogs=(cost.first['cost'] as num).toDouble();final expenses=(expense.first['amount'] as num).toDouble();
@@ -358,7 +358,7 @@ class StoreDb {
     if(from!=null){clauses.add('substr(created_at,1,10)>=?');args.add(dayKey(from));}
     if(to!=null){clauses.add('substr(created_at,1,10)<=?');args.add(dayKey(to));}
     final where=clauses.isEmpty?'1=1':clauses.join(' AND ');
-    return db.rawQuery("SELECT 'Sale payment' kind,amount,method,created_at,reference FROM payments WHERE $where UNION ALL SELECT 'Expense' kind,amount,category method,created_at,'EXP-'||id reference FROM expenses WHERE $where UNION ALL SELECT 'Refund' kind,amount,reason method,created_at,'REF-'||id reference FROM refunds WHERE $where ORDER BY created_at DESC",[...args,...args,...args]);
+    return db.rawQuery("SELECT 'Sale payment' kind,'IN' direction,amount,method,created_at,reference FROM payments WHERE $where UNION ALL SELECT 'Booking deposit' kind,'IN' direction,amount,method,created_at,reference FROM booking_payments WHERE $where UNION ALL SELECT 'Expense' kind,'OUT' direction,amount,category method,created_at,'EXP-'||id reference FROM expenses WHERE $where UNION ALL SELECT 'Stock purchase' kind,'OUT' direction,paid amount,note method,created_at,ref reference FROM purchases WHERE $where UNION ALL SELECT 'Refund' kind,'OUT' direction,amount,reason method,created_at,'REF-'||id reference FROM refunds WHERE $where ORDER BY created_at DESC",[...args,...args,...args,...args,...args]);
   }
   Future<String> exportTransactionsCsv({DateTime? from,DateTime? to}) async {
     final clauses=<String>[];final args=<Object?>[];
