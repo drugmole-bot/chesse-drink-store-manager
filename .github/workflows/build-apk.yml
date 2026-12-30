@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/build-apk.yml'
       - 'CHESSE_Drink_Store_Manager_Source.zip'
+      - 'patches/**'
   workflow_dispatch:
 
 permissions:
@@ -23,6 +24,28 @@ jobs:
           mkdir -p app
           unzip -q CHESSE_Drink_Store_Manager_Source.zip -d app
           test -f app/chesse_drink_store_manager/pubspec.yaml
+      - name: Apply verified source and Android build fixes
+        run: |
+          cd app/chesse_drink_store_manager
+          cat ../../patches/main.dart.gz.b64.* | base64 -d | gzip -d > lib/main.dart
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("android/gradle.properties")
+          if p.exists():
+              s = p.read_text()
+              s = s.replace("-Xmx8G -XX:MaxMetaspaceSize=4G", "-Xmx2G -XX:MaxMetaspaceSize=1G")
+              p.write_text(s)
+          p = Path("android/app/build.gradle.kts")
+          if p.exists():
+              s = p.read_text()
+              if "isCoreLibraryDesugaringEnabled" not in s:
+                  s = s.replace("compileOptions {", "compileOptions {\n        isCoreLibraryDesugaringEnabled = true")
+              if "coreLibraryDesugaring(" not in s:
+                  s = s.replace("dependencies {", 'dependencies {\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")')
+              p.write_text(s)
+          PY
+          test -s lib/main.dart
+          grep -q 'CardThemeData' lib/main.dart
       - name: Set up Java
         uses: actions/setup-java@v4
         with:
