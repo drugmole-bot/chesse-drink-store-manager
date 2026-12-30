@@ -1,12 +1,6 @@
 name: Build CHESSE Drink Store Manager APK
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/build-apk.yml'
-      - 'CHESSE_Drink_Store_Manager_Source.zip'
-      - 'patched-main.dart'
   workflow_dispatch:
 
 permissions:
