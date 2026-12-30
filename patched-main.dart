@@ -27,11 +27,11 @@ String stamp([DateTime? d]) => DateFormat('yyyy-MM-dd HH:mm:ss').format(d ?? Dat
 String dayKey([DateTime? d]) => DateFormat('yyyy-MM-dd').format(d ?? DateTime.now());
 
 class PinGate extends StatefulWidget{const PinGate({super.key,required this.child});final Widget child;@override State<PinGate>createState()=>_PinGateState();}
-class _PinGateState extends State<PinGate> with WidgetsBindingObserver{final pin=TextEditingController(),confirm=TextEditingController();bool loading=true,setup=false,visible=false,unlocked=false;String? saved;
+class _PinGateState extends State<PinGate> with WidgetsBindingObserver{final pin=TextEditingController(),confirm=TextEditingController();bool loading=true,setup=false,visible=false,unlocked=false;String? saved;int failedAttempts=0;DateTime? lockedUntil;
  @override void initState(){super.initState();WidgetsBinding.instance.addObserver(this);load();}
  @override void didChangeAppLifecycleState(AppLifecycleState state){if(state==AppLifecycleState.paused||state==AppLifecycleState.inactive){if(unlocked&&mounted)setState(()=>unlocked=false);pin.clear();confirm.clear();}}
  Future<void> load()async{final prefs=await SharedPreferences.getInstance();saved=prefs.getString('admin_pin_sha256');if(mounted)setState((){setup=saved==null;loading=false;});}
- Future<void> submit()async{final value=pin.text.trim();if(value.length!=6||int.tryParse(value)==null){ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('PIN must contain exactly six digits.')));return;}final hash=sha256.convert(utf8.encode(value)).toString();if(setup){if(confirm.text.trim()!=value){ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('PIN confirmation does not match.')));return;}final prefs=await SharedPreferences.getInstance();await prefs.setString('admin_pin_sha256',hash);saved=hash;if(mounted)setState(()=>unlocked=true);return;}if(hash==saved){if(mounted)setState(()=>unlocked=true);}else{pin.clear();ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Incorrect PIN.')));}}
+ Future<void> submit()async{if(lockedUntil!=null&&DateTime.now().isBefore(lockedUntil!)){final seconds=lockedUntil!.difference(DateTime.now()).inSeconds+1;ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text('Too many attempts. Try again in $seconds seconds.')));return;}if(lockedUntil!=null){lockedUntil=null;failedAttempts=0;}final value=pin.text.trim();if(value.length!=6||int.tryParse(value)==null){ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('PIN must contain exactly six digits.')));return;}final hash=sha256.convert(utf8.encode(value)).toString();if(setup){if(confirm.text.trim()!=value){ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('PIN confirmation does not match.')));return;}final prefs=await SharedPreferences.getInstance();await prefs.setString('admin_pin_sha256',hash);saved=hash;if(mounted)setState(()=>unlocked=true);return;}if(hash==saved){failedAttempts=0;if(mounted)setState(()=>unlocked=true);}else{pin.clear();failedAttempts++;if(failedAttempts>=5){lockedUntil=DateTime.now().add(const Duration(seconds:30));failedAttempts=0;}ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(lockedUntil==null?'Incorrect PIN.':'Too many attempts. App locked for 30 seconds.')));}}
  @override Widget build(BuildContext c){if(unlocked)return widget.child;if(loading)return const Scaffold(body:Center(child:CircularProgressIndicator()));return Scaffold(body:Center(child:SingleChildScrollView(padding:const EdgeInsets.all(28),child:ConstrainedBox(constraints:const BoxConstraints(maxWidth:360),child:Column(mainAxisSize:MainAxisSize.min,children:[const Icon(Icons.local_drink,size:60,color:blue),const Text('CHESSE DRINK STORE',style:TextStyle(fontSize:20,fontWeight:FontWeight.w900)),Text(setup?'Create administrator PIN':'Enter administrator PIN'),TextField(controller:pin,keyboardType:TextInputType.number,maxLength:6,obscureText:!visible,decoration:InputDecoration(labelText:'6-digit PIN',counterText:'',suffixIcon:IconButton(onPressed:()=>setState(()=>visible=!visible),icon:Icon(visible?Icons.visibility_off:Icons.visibility)))),if(setup)TextField(controller:confirm,keyboardType:TextInputType.number,maxLength:6,obscureText:true,decoration:const InputDecoration(labelText:'Confirm PIN',counterText:'')),FilledButton(onPressed:submit,child:Text(setup?'Set PIN':'Unlock'))])))));}
  @override void dispose(){WidgetsBinding.instance.removeObserver(this);pin.dispose();confirm.dispose();super.dispose();}
 }
@@ -374,10 +374,15 @@ class StoreDb {
     });
   }
   Future<String> backup() async {
-    await db.execute('PRAGMA wal_checkpoint(FULL)');
-    final root=await getApplicationDocumentsDirectory(); final source=File(db.path);
-    final dir=Directory(p.join(root.path,'CHESSE Drink Store Manager','Recovery Backups')); await dir.create(recursive:true);
-    final target=p.join(dir.path,'backup_${DateTime.now().millisecondsSinceEpoch}.db');await source.copy(target);return target;
+    final checkpoint=await db.rawQuery('PRAGMA wal_checkpoint(TRUNCATE)');
+    if(checkpoint.isNotEmpty&&(checkpoint.first['busy'] as num? ?? 0)>0)throw Exception('Database is busy. Close active operations and retry the backup.');
+    final root=await getApplicationDocumentsDirectory();final source=File(db.path);
+    if(!await source.exists())throw Exception('The live database file could not be found.');
+    final dir=Directory(p.join(root.path,'CHESSE Drink Store Manager','Recovery Backups'));await dir.create(recursive:true);
+    final target=File(p.join(dir.path,'backup_${DateTime.now().millisecondsSinceEpoch}.db'));
+    await source.copy(target.path);
+    try{final check=await openDatabase(target.path,readOnly:true);try{final result=await check.rawQuery('PRAGMA integrity_check');if(result.isEmpty||result.first.values.first.toString().toLowerCase()!='ok')throw Exception('Backup integrity verification failed.');}finally{await check.close();}}catch(e){if(await target.exists())await target.delete();throw Exception('Backup was not verified and has been discarded. $e');}
+    return target.path;
   }
   Future<void> backupIfDue() async {
     final prefs=await SharedPreferences.getInstance();final today=dayKey();
@@ -629,16 +634,17 @@ class _SalesPageState extends State<SalesPage> {
 }
 Future<void> showSaleReceipt(int saleId) async {
  final db=StoreDb.instance.db;
- final rows=await db.rawQuery('SELECT s.*,c.name customer,c.phone phone FROM sales s LEFT JOIN customers c ON c.id=s.customer_id WHERE s.id=?',[saleId]);
+ final rows=await db.rawQuery('SELECT s.*,c.name customer,c.phone phone,c.address customer_address FROM sales s LEFT JOIN customers c ON c.id=s.customer_id WHERE s.id=?',[saleId]);
  if(rows.isEmpty)throw Exception('Sale not found.');
  final sale=rows.first;final items=await db.rawQuery('SELECT i.*,p.name product FROM sale_items i JOIN products p ON p.id=i.product_id WHERE i.sale_id=?',[saleId]);
  final settings=await db.query('settings');
- final storeRow=settings.where((x)=>x['key']=='business_name');final store=storeRow.isEmpty?'CHESSE Drink Store':storeRow.first['value'];
+ final storeRow=settings.where((x)=>x['key']=='business_name');final store=storeRow.isEmpty?'CHESSE Drink Store':storeRow.first['value'];final phoneRow=settings.where((x)=>x['key']=='business_phone');final addressRow=settings.where((x)=>x['key']=='business_address');final storePhone=phoneRow.isEmpty?'':phoneRow.first['value'].toString();final storeAddress=addressRow.isEmpty?'':addressRow.first['value'].toString();
  final doc=pw.Document();
  doc.addPage(pw.Page(build:(ctx)=>pw.Column(crossAxisAlignment:pw.CrossAxisAlignment.start,children:[
   pw.Text(store.toString(),style:pw.TextStyle(fontSize:22,fontWeight:pw.FontWeight.bold)),
+  if(storeAddress.isNotEmpty)pw.Text(storeAddress.toString()),if(storePhone.isNotEmpty)pw.Text('Tel: $storePhone'),
   pw.Text('SALES RECEIPT',style:pw.TextStyle(fontSize:14,fontWeight:pw.FontWeight.bold)),
-  pw.SizedBox(height:8),pw.Text('Receipt: ${sale['ref']}'),pw.Text('Date: ${sale['created_at']}'),pw.Text('Customer: ${sale['customer']??'Walk-in'}'),pw.Divider(),
+  pw.SizedBox(height:8),pw.Text('Receipt: ${sale['ref']}'),pw.Text('Date: ${sale['created_at']}'),pw.Text('Customer: ${sale['customer']??'Walk-in'}'),if((sale['phone']??'').toString().isNotEmpty)pw.Text('Customer phone: ${sale['phone']}'),if((sale['customer_address']??'').toString().isNotEmpty)pw.Text('Customer address: ${sale['customer_address']}'),pw.Divider(),
   pw.Table.fromTextArray(headers:['Item','Qty','Unit price','Amount'],data:items.map((i)=>[i['product'].toString(),'${i['qty']} ${i['unit']}',money.format(i['unit_price']),money.format(i['line_total'])]).toList()),
   pw.Divider(),pw.Align(alignment:pw.Alignment.centerRight,child:pw.Column(crossAxisAlignment:pw.CrossAxisAlignment.end,children:[
    pw.Text('Subtotal: ${money.format(sale['subtotal']??sale['total'])}'),pw.Text('Discount: ${money.format(sale['discount']??0)}'),pw.Text('TOTAL: ${money.format(sale['total'])}',style:pw.TextStyle(fontWeight:pw.FontWeight.bold,fontSize:16)),pw.Text('Paid: ${money.format(sale['paid'])}'),pw.Text('Balance: ${money.format(sale['balance'])}')
