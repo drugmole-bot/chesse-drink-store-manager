@@ -40,45 +40,26 @@ class _PinGateState extends State<PinGate> {
  }
  Future<void> submit() async {
   final value=pin.text.trim();
-  if(value.length!=6 || int.tryParse(value)==null){
-   ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('PIN must contain exactly six digits.')));
-   return;
-  }
+  if(value.length!=6 || int.tryParse(value)==null){ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('PIN must contain exactly six digits.')));return;}
   final hash=sha256.convert(utf8.encode(value)).toString();
   if(setup){
-   if(confirm.text.trim()!=value){
-    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('PIN confirmation does not match.')));
-    return;
-   }
-   final prefs=await SharedPreferences.getInstance();
-   await prefs.setString('admin_pin_sha256',hash);
-   saved=hash;
-   if(mounted)setState(()=>unlocked=true);
-   return;
+   if(confirm.text.trim()!=value){ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('PIN confirmation does not match.')));return;}
+   final prefs=await SharedPreferences.getInstance();await prefs.setString('admin_pin_sha256',hash);saved=hash;
+   if(mounted)setState(()=>unlocked=true);return;
   }
-  if(hash==saved){
-   if(mounted)setState(()=>unlocked=true);
-  }else{
-   pin.clear();
-   ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Incorrect PIN.')));
-  }
+  if(hash==saved){if(mounted)setState(()=>unlocked=true);}else{pin.clear();ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Incorrect PIN.')));}
  }
  @override Widget build(BuildContext context){
   if(unlocked)return widget.child;
   if(loading)return const Scaffold(body:Center(child:CircularProgressIndicator()));
   return Scaffold(body:Center(child:SingleChildScrollView(padding:const EdgeInsets.all(28),child:ConstrainedBox(constraints:const BoxConstraints(maxWidth:360),child:Column(mainAxisSize:MainAxisSize.min,children:[
    Container(width:76,height:76,decoration:BoxDecoration(gradient:const LinearGradient(colors:[blue,cyan]),borderRadius:BorderRadius.circular(24)),child:const Icon(Icons.local_drink,color:Colors.white,size:38)),
-   const SizedBox(height:20),
-   const Text('CHESSE DRINK STORE',style:TextStyle(fontSize:20,fontWeight:FontWeight.w900,letterSpacing:1)),
-   const SizedBox(height:8),
-   Text(setup?'Create your administrator PIN':'Enter administrator PIN',style:const TextStyle(color:Colors.grey)),
-   const SizedBox(height:22),
-   TextField(controller:pin,keyboardType:TextInputType.number,maxLength:6,obscureText:!visible,decoration:InputDecoration(labelText:'6-digit PIN',counterText:'',border:const OutlineInputBorder(),suffixIcon:IconButton(onPressed:()=>setState(()=>visible=!visible),icon:Icon(visible?Icons.visibility_off:Icons.visibility)))),
+   const SizedBox(height:20),const Text('CHESSE DRINK STORE',style:TextStyle(fontSize:20,fontWeight:FontWeight.w900,letterSpacing:1)),
+   const SizedBox(height:8),Text(setup?'Create your administrator PIN':'Enter administrator PIN',style:const TextStyle(color:Colors.grey)),
+   const SizedBox(height:22),TextField(controller:pin,keyboardType:TextInputType.number,maxLength:6,obscureText:!visible,decoration:InputDecoration(labelText:'6-digit PIN',counterText:'',border:const OutlineInputBorder(),suffixIcon:IconButton(onPressed:()=>setState(()=>visible=!visible),icon:Icon(visible?Icons.visibility_off:Icons.visibility)))),
    if(setup)TextField(controller:confirm,keyboardType:TextInputType.number,maxLength:6,obscureText:true,decoration:const InputDecoration(labelText:'Confirm PIN',counterText:'',border:OutlineInputBorder())),
-   const SizedBox(height:12),
-   SizedBox(width:double.infinity,child:FilledButton(onPressed:submit,child:Text(setup?'Set PIN':'Unlock'))),
-   const SizedBox(height:12),
-   const Text('Your PIN is stored on this device.',style:TextStyle(fontSize:11,color:Colors.grey))
+   const SizedBox(height:12),SizedBox(width:double.infinity,child:FilledButton(onPressed:submit,child:Text(setup?'Set PIN':'Unlock'))),
+   const SizedBox(height:12),const Text('Your PIN is stored on this device.',style:TextStyle(fontSize:11,color:Colors.grey))
   ])))));
  }
  @override void dispose(){pin.dispose();confirm.dispose();super.dispose();}
@@ -210,6 +191,18 @@ class StoreDb {
     });
   }
   Future<void> addExpense(String category,double amount,String note) async { if(amount<=0) throw Exception('Enter a valid amount.'); await db.insert('expenses',{'category':category,'amount':amount,'note':note,'created_at':stamp()}); await log('Expense recorded','$category · ${money.format(amount)}'); }
+  Future<void> restoreBackup(String sourcePath) async {
+    final candidate=await openDatabase(sourcePath,readOnly:true);
+    try {
+      final tables=await candidate.rawQuery("SELECT name FROM sqlite_master WHERE type='table'");
+      final names=tables.map((r)=>r['name'].toString()).toSet();
+      for(final required in ['customers','products','sales','crate_ledger','bookings','requests']){if(!names.contains(required))throw Exception('This is not a valid CHESSE Drink Store backup.');}
+    } finally {await candidate.close();}
+    final root=await getApplicationDocumentsDirectory();
+    final target=File(p.join(root.path,'CHESSE Drink Store Manager','chesse_drink_store.db'));
+    await _db?.close();_db=null;await File(sourcePath).copy(target.path);await init();
+    await log('Database restored','Backup imported from selected file');
+  }
   Future<void> backup() async {
     final root=await getApplicationDocumentsDirectory(); final source=File(p.join(root.path,'CHESSE Drink Store Manager','chesse_drink_store.db'));
     final dir=Directory(p.join(root.path,'CHESSE Drink Store Manager','Recovery Backups')); await dir.create(recursive:true);
