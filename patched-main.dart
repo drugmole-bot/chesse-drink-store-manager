@@ -52,10 +52,10 @@ class StoreDb {
     final root = await getApplicationDocumentsDirectory();
     final dir = Directory(p.join(root.path, 'CHESSE Drink Store Manager'));
     await dir.create(recursive: true);
-    _db = await openDatabase(p.join(dir.path, 'chesse_drink_store.db'), version: 1, onCreate: (db, v) async {
+    _db = await openDatabase(p.join(dir.path, 'chesse_drink_store.db'), version: 2, onCreate: (db, v) async {
       await db.execute('''CREATE TABLE customers(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,phone TEXT,address TEXT,category TEXT,notes TEXT,created_at TEXT NOT NULL)''');
       await db.execute('''CREATE TABLE products(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,brand TEXT,category TEXT,unit TEXT NOT NULL DEFAULT 'crate',bottles_per_pack INTEGER NOT NULL DEFAULT 1,packs_per_crate INTEGER NOT NULL DEFAULT 1,stock_bottles INTEGER NOT NULL DEFAULT 0,cost_price REAL NOT NULL DEFAULT 0,sell_price REAL NOT NULL DEFAULT 0,crate_price REAL NOT NULL DEFAULT 0,low_stock INTEGER NOT NULL DEFAULT 0,archived INTEGER NOT NULL DEFAULT 0)''');
-      await db.execute('''CREATE TABLE sales(id INTEGER PRIMARY KEY AUTOINCREMENT,ref TEXT UNIQUE NOT NULL,customer_id INTEGER,total REAL NOT NULL,paid REAL NOT NULL,balance REAL NOT NULL,status TEXT NOT NULL,created_at TEXT NOT NULL,notes TEXT)''');
+      await db.execute('''CREATE TABLE sales(id INTEGER PRIMARY KEY AUTOINCREMENT,ref TEXT UNIQUE NOT NULL,customer_id INTEGER,subtotal REAL NOT NULL DEFAULT 0,discount REAL NOT NULL DEFAULT 0,total REAL NOT NULL,paid REAL NOT NULL,balance REAL NOT NULL,status TEXT NOT NULL,created_at TEXT NOT NULL,notes TEXT)''');
       await db.execute('''CREATE TABLE sale_items(id INTEGER PRIMARY KEY AUTOINCREMENT,sale_id INTEGER NOT NULL,product_id INTEGER NOT NULL,qty REAL NOT NULL,unit TEXT NOT NULL,unit_price REAL NOT NULL,line_total REAL NOT NULL,cost_total REAL NOT NULL)''');
       await db.execute('''CREATE TABLE payments(id INTEGER PRIMARY KEY AUTOINCREMENT,sale_id INTEGER NOT NULL,customer_id INTEGER,amount REAL NOT NULL,method TEXT NOT NULL,reference TEXT UNIQUE NOT NULL,created_at TEXT NOT NULL,note TEXT)''');
       await db.execute('''CREATE TABLE crate_ledger(id INTEGER PRIMARY KEY AUTOINCREMENT,customer_id INTEGER,crate_type TEXT NOT NULL,qty INTEGER NOT NULL,kind TEXT NOT NULL,value REAL NOT NULL DEFAULT 0,created_at TEXT NOT NULL,note TEXT)''');
@@ -67,32 +67,108 @@ class StoreDb {
       await db.execute('''CREATE TABLE stock_movements(id INTEGER PRIMARY KEY AUTOINCREMENT,product_id INTEGER NOT NULL,qty_bottles INTEGER NOT NULL,kind TEXT NOT NULL,reference TEXT,created_at TEXT NOT NULL,note TEXT)''');
       await db.execute('''CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)''');
       await db.execute('''CREATE TABLE activity(id INTEGER PRIMARY KEY AUTOINCREMENT,action TEXT NOT NULL,details TEXT,created_at TEXT NOT NULL)''');
+      await db.execute('''CREATE TABLE suppliers(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,phone TEXT,address TEXT,notes TEXT,created_at TEXT NOT NULL)''');
+      await db.execute('''CREATE TABLE purchases(id INTEGER PRIMARY KEY AUTOINCREMENT,supplier_id INTEGER,ref TEXT UNIQUE NOT NULL,total REAL NOT NULL,paid REAL NOT NULL,balance REAL NOT NULL,status TEXT NOT NULL,created_at TEXT NOT NULL,note TEXT)''');
+      await db.execute('''CREATE TABLE purchase_items(id INTEGER PRIMARY KEY AUTOINCREMENT,purchase_id INTEGER NOT NULL,product_id INTEGER NOT NULL,qty_bottles INTEGER NOT NULL,cost_per_bottle REAL NOT NULL,line_total REAL NOT NULL)''');
+      await db.execute('''CREATE TABLE damaged_stock(id INTEGER PRIMARY KEY AUTOINCREMENT,product_id INTEGER NOT NULL,qty_bottles INTEGER NOT NULL,reason TEXT NOT NULL,created_at TEXT NOT NULL,note TEXT)''');
+      await db.execute('''CREATE TABLE refunds(id INTEGER PRIMARY KEY AUTOINCREMENT,sale_id INTEGER NOT NULL,amount REAL NOT NULL,reason TEXT NOT NULL,created_at TEXT NOT NULL,restocked INTEGER NOT NULL DEFAULT 0)''');
       await db.insert('settings', {'key':'store_name','value':'My Drink Store'});
       await db.insert('settings', {'key':'currency','value':'NGN'});
+    }, onUpgrade: (db, oldVersion, newVersion) async {
+      if(oldVersion<2){
+        await db.execute("ALTER TABLE sales ADD COLUMN subtotal REAL NOT NULL DEFAULT 0");
+        await db.execute("ALTER TABLE sales ADD COLUMN discount REAL NOT NULL DEFAULT 0");
+        await db.execute('''CREATE TABLE IF NOT EXISTS suppliers(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,phone TEXT,address TEXT,notes TEXT,created_at TEXT NOT NULL)''');
+        await db.execute('''CREATE TABLE IF NOT EXISTS purchases(id INTEGER PRIMARY KEY AUTOINCREMENT,supplier_id INTEGER,ref TEXT UNIQUE NOT NULL,total REAL NOT NULL,paid REAL NOT NULL,balance REAL NOT NULL,status TEXT NOT NULL,created_at TEXT NOT NULL,note TEXT)''');
+        await db.execute('''CREATE TABLE IF NOT EXISTS purchase_items(id INTEGER PRIMARY KEY AUTOINCREMENT,purchase_id INTEGER NOT NULL,product_id INTEGER NOT NULL,qty_bottles INTEGER NOT NULL,cost_per_bottle REAL NOT NULL,line_total REAL NOT NULL)''');
+        await db.execute('''CREATE TABLE IF NOT EXISTS damaged_stock(id INTEGER PRIMARY KEY AUTOINCREMENT,product_id INTEGER NOT NULL,qty_bottles INTEGER NOT NULL,reason TEXT NOT NULL,created_at TEXT NOT NULL,note TEXT)''');
+        await db.execute('''CREATE TABLE IF NOT EXISTS refunds(id INTEGER PRIMARY KEY AUTOINCREMENT,sale_id INTEGER NOT NULL,amount REAL NOT NULL,reason TEXT NOT NULL,created_at TEXT NOT NULL,restocked INTEGER NOT NULL DEFAULT 0)''');
+        await db.execute("UPDATE sales SET subtotal=total WHERE subtotal=0 AND discount=0");
+      }
     });
   }
   Database get db => _db!;
   Future<List<Map<String,Object?>>> rows(String table,{String? where,List<Object?>? args,String order='id DESC'}) => db.query(table,where:where,whereArgs:args,orderBy:order);
   Future<int> addCustomer(Map<String,Object?> v) async { final id=await db.insert('customers',{...v,'created_at':stamp()}); await log('Customer created',v['name'].toString()); return id; }
+  Future<void> updateCustomer(int id,Map<String,Object?> v) async {await db.update('customers',v,where:'id=?',whereArgs:[id]);await log('Customer updated',v['name']?.toString()??'#$id');}
+  Future<List<Map<String,Object?>>> paymentHistory(int customerId) async => db.rawQuery('SELECT p.*,s.ref sale_ref FROM payments p LEFT JOIN sales s ON s.id=p.sale_id WHERE p.customer_id=? ORDER BY p.id DESC',[customerId]);
+  Future<double> stockValuation() async {final r=await db.rawQuery('SELECT COALESCE(SUM(stock_bottles*cost_price),0) value FROM products WHERE archived=0');return (r.first['value'] as num).toDouble();}
+  Future<int> addSupplier(Map<String,Object?> v) async => db.insert('suppliers',{...v,'created_at':stamp()});
+  Future<void> recordPurchase({required int productId,required int qtyBottles,required double costPerBottle,int? supplierId,String? note}) async {
+    if(qtyBottles<=0||costPerBottle<0)throw Exception('Enter a positive stock quantity and valid cost.');
+    await db.transaction((txn)async{
+      final product=(await txn.query('products',where:'id=?',whereArgs:[productId],limit:1)).first;
+      final total=qtyBottles*costPerBottle;final ref='PUR-'+DateTime.now().microsecondsSinceEpoch.toString();
+      final purchaseId=await txn.insert('purchases',{'supplier_id':supplierId,'ref':ref,'total':total,'paid':total,'balance':0,'status':'paid','created_at':stamp(),'note':note});
+      await txn.insert('purchase_items',{'purchase_id':purchaseId,'product_id':productId,'qty_bottles':qtyBottles,'cost_per_bottle':costPerBottle,'line_total':total});
+      await txn.update('products',{'stock_bottles':(product['stock_bottles'] as int)+qtyBottles,'cost_price':costPerBottle},where:'id=?',whereArgs:[productId]);
+      await txn.insert('stock_movements',{'product_id':productId,'qty_bottles':qtyBottles,'kind':'purchase','reference':ref,'created_at':stamp(),'note':note});
+    });
+    await log('Stock purchased','$qtyBottles bottles · ${money.format(qtyBottles*costPerBottle)}');
+  }
+  Future<void> recordDamagedStock(int productId,int qty,String reason,String note) async {
+    if(qty<=0||reason.trim().isEmpty)throw Exception('Enter quantity and damage reason.');
+    await db.transaction((txn)async{
+      final product=(await txn.query('products',where:'id=?',whereArgs:[productId],limit:1)).first;
+      final stock=product['stock_bottles'] as int;if(qty>stock)throw Exception('Damaged quantity exceeds available stock.');
+      await txn.update('products',{'stock_bottles':stock-qty},where:'id=?',whereArgs:[productId]);
+      await txn.insert('damaged_stock',{'product_id':productId,'qty_bottles':qty,'reason':reason,'created_at':stamp(),'note':note});
+      await txn.insert('stock_movements',{'product_id':productId,'qty_bottles':-qty,'kind':'damaged','created_at':stamp(),'note':'$reason · $note'});
+    });
+    await log('Stock marked damaged','$qty bottles · $reason');
+  }
+  Future<void> cancelSale(int saleId,String reason) async {
+    await db.transaction((txn)async{
+      final sale=(await txn.query('sales',where:'id=?',whereArgs:[saleId],limit:1)).first;
+      if(sale['status']=='reversed')throw Exception('Sale is already cancelled.');
+      final items=await txn.query('sale_items',where:'sale_id=?',whereArgs:[saleId]);
+      for(final item in items){
+        final product=(await txn.query('products',where:'id=?',whereArgs:[item['product_id']])).first;
+        final factor=item['unit']=='crate'?(product['bottles_per_pack'] as int)*(product['packs_per_crate'] as int):item['unit']=='pack'?(product['bottles_per_pack'] as int):1;
+        final bottles=((item['qty'] as num)*factor).round();
+        await txn.update('products',{'stock_bottles':(product['stock_bottles'] as int)+bottles},where:'id=?',whereArgs:[item['product_id']]);
+        await txn.insert('stock_movements',{'product_id':item['product_id'],'qty_bottles':bottles,'kind':'sale_reversal','reference':sale['ref'],'created_at':stamp(),'note':reason});
+      }
+      await txn.insert('refunds',{'sale_id':saleId,'amount':sale['paid'],'reason':reason,'created_at':stamp(),'restocked':1});
+      await txn.update('sales',{'status':'reversed','balance':0},where:'id=?',whereArgs:[saleId]);
+    });
+    await log('Sale cancelled','Sale #$saleId · $reason');
+  }
+  Future<void> recordRefund(int saleId,double amount,String reason) async {
+    if(amount<=0||reason.trim().isEmpty)throw Exception('Enter a refund amount and reason.');
+    await db.transaction((txn)async{
+      final sale=(await txn.query('sales',where:'id=?',whereArgs:[saleId],limit:1)).first;
+      if(sale['status']=='reversed')throw Exception('Cancelled sales cannot be refunded again.');
+      final paid=(sale['paid'] as num).toDouble();
+      final refunded=(await txn.rawQuery('SELECT COALESCE(SUM(amount),0) amount FROM refunds WHERE sale_id=?',[saleId])).first['amount'] as num;
+      if(amount>paid-refunded.toDouble())throw Exception('Refund exceeds the amount received.');
+      await txn.insert('refunds',{'sale_id':saleId,'amount':amount,'reason':reason,'created_at':stamp(),'restocked':0});
+      final totalRefund=refunded.toDouble()+amount;
+      await txn.update('sales',{'status':totalRefund>=paid?'refunded':'partially_refunded'},where:'id=?',whereArgs:[saleId]);
+    });
+    await log('Refund recorded','Sale #$saleId · ${money.format(amount)}');
+  }
   Future<int> addProduct(Map<String,Object?> v) async { final id=await db.insert('products',v); await log('Product created',v['name'].toString()); return id; }
   Future<void> log(String a,String d) => db.insert('activity',{'action':a,'details':d,'created_at':stamp()});
   Future<Map<String,double>> summary() async {
     final now=dayKey();
     final s=await db.rawQuery("SELECT COALESCE(SUM(total),0) sales,COALESCE(SUM(paid),0) paid,COALESCE(SUM(balance),0) debt FROM sales WHERE substr(created_at,1,10)=? AND status!='reversed'",[now]);
     final e=await db.rawQuery("SELECT COALESCE(SUM(amount),0) amount FROM expenses WHERE substr(created_at,1,10)=?",[now]);
-    final c=await db.rawQuery("SELECT COALESCE(SUM(CASE WHEN kind IN ('issued','owed') THEN qty WHEN kind IN ('returned','settled') THEN -qty ELSE 0 END),0) qty FROM crate_ledger");
+    final c=await db.rawQuery("SELECT COALESCE(SUM(CASE WHEN lower(kind) IN ('issued','owed') THEN qty WHEN lower(kind) IN ('returned','settled') THEN -qty ELSE 0 END),0) qty FROM crate_ledger");
     final b=await db.rawQuery("SELECT COUNT(*) n FROM bookings WHERE status IN ('Pending','Confirmed','Ready')");
     final r=await db.rawQuery("SELECT COUNT(*) n FROM requests WHERE status IN ('Pending','Approved')");
     final pdt=await db.rawQuery("SELECT COUNT(*) n FROM products WHERE archived=0");
     return {'sales':(s.first['sales'] as num).toDouble(),'paid':(s.first['paid'] as num).toDouble(),'debt':(s.first['debt'] as num).toDouble(),'expenses':(e.first['amount'] as num).toDouble(),'crateDebt':(c.first['qty'] as num).toDouble(),'bookings':(b.first['n'] as num).toDouble(),'requests':(r.first['n'] as num).toDouble(),'products':(pdt.first['n'] as num).toDouble()};
   }
-  Future<void> recordSale({required int? customerId,required List<CartLine> lines,required double paid,required String method}) async {
+  Future<void> recordSale({required int? customerId,required List<CartLine> lines,required double paid,required String method,double discount=0}) async {
     if(lines.isEmpty) throw Exception('Add at least one product.');
     await db.transaction((txn) async {
-      double total=0; for(final l in lines){total+=l.qty*l.price;}
-      if(paid<0||paid>total) throw Exception('Payment must be between zero and the sale total.');
+      double subtotal=0; for(final l in lines){subtotal+=l.qty*l.price;}
+      if(discount<0||discount>subtotal)throw Exception('Discount must be between zero and the subtotal.');
+      final total=subtotal-discount;
+      if(paid<0||paid>total) throw Exception('Payment must be between zero and the sale total after discount.');
       final ref='SAL-${DateTime.now().millisecondsSinceEpoch}';
-      final saleId=await txn.insert('sales',{'ref':ref,'customer_id':customerId,'total':total,'paid':paid,'balance':total-paid,'status':'completed','created_at':stamp()});
+      final saleId=await txn.insert('sales',{'ref':ref,'customer_id':customerId,'subtotal':subtotal,'discount':discount,'total':total,'paid':paid,'balance':total-paid,'status':total-paid<0.01?'paid':'completed','created_at':stamp()});
       for(final l in lines){
         final pr=(await txn.query('products',where:'id=?',whereArgs:[l.productId],limit:1)).first;
         final factor=l.unit=='crate'?(pr['bottles_per_pack'] as int)*(pr['packs_per_crate'] as int):l.unit=='pack'?(pr['bottles_per_pack'] as int):1;
@@ -114,11 +190,11 @@ class StoreDb {
   });
   Future<void> addCrate({int? customerId,required String type,required int qty,required String kind,double value=0,String? note}) async {
     if(customerId==null) throw Exception('Select a customer for every crate movement.');
-    if(type.trim().isEmpty || qty<=0) throw Exception('Enter a crate type and a positive quantity.');
+    if(type.trim().isEmpty || (movement!='charge' && qty<=0) || (movement=='charge' && value<=0)) throw Exception('Enter a crate type and a positive physical quantity or charge value.');
     final movement=kind.toLowerCase().trim();
     if(!['issued','owed','returned','settled','charge'].contains(movement)) throw Exception('Use issued, owed, returned, settled, or charge.');
     await db.transaction((txn) async {
-      final rows=await txn.rawQuery("SELECT COALESCE(SUM(CASE WHEN lower(kind) IN ('issued','owed','charge') THEN qty WHEN lower(kind) IN ('returned','settled') THEN -qty ELSE 0 END),0) balance FROM crate_ledger WHERE customer_id=? AND lower(crate_type)=lower(?)",[customerId,type.trim()]);
+      final rows=await txn.rawQuery("SELECT COALESCE(SUM(CASE WHEN lower(kind) IN ('issued','owed') THEN qty WHEN lower(kind) IN ('returned','settled') THEN -qty ELSE 0 END),0) balance FROM crate_ledger WHERE customer_id=? AND lower(crate_type)=lower(?)",[customerId,type.trim()]);
       final balance=(rows.first['balance'] as num).toInt();
       if(['returned','settled'].contains(movement) && qty>balance) throw Exception('Cannot settle more crates than owed. Current balance: $balance.');
       await txn.insert('crate_ledger',{'customer_id':customerId,'crate_type':type.trim(),'qty':qty,'kind':movement,'value':value,'created_at':stamp(),'note':note});
@@ -235,9 +311,33 @@ class StoreDb {
     });
   }
   Future<void> backup() async {
-    final root=await getApplicationDocumentsDirectory(); final source=File(p.join(root.path,'CHESSE Drink Store Manager','chesse_drink_store.db'));
+    await db.execute('PRAGMA wal_checkpoint(FULL)');
+    final root=await getApplicationDocumentsDirectory(); final source=File(db.path);
     final dir=Directory(p.join(root.path,'CHESSE Drink Store Manager','Recovery Backups')); await dir.create(recursive:true);
     await source.copy(p.join(dir.path,'backup_${DateTime.now().millisecondsSinceEpoch}.db'));
+  }
+  Future<void> backupIfDue() async {
+    final prefs=await SharedPreferences.getInstance();final today=dayKey();
+    if(prefs.getString('last_auto_backup')==today)return;
+    await backup();await prefs.setString('last_auto_backup',today);
+  }
+  Future<List<Map<String,Object?>>> cashFlow({DateTime? from,DateTime? to}) async {
+    final clauses=<String>[];final args=<Object?>[];
+    if(from!=null){clauses.add('substr(created_at,1,10)>=?');args.add(dayKey(from));}
+    if(to!=null){clauses.add('substr(created_at,1,10)<=?');args.add(dayKey(to));}
+    final where=clauses.isEmpty?'1=1':clauses.join(' AND ');
+    return db.rawQuery("SELECT 'Sale payment' kind,amount,method,created_at,reference FROM payments WHERE $where UNION ALL SELECT 'Expense' kind,amount,category method,created_at,'EXP-'||id reference FROM expenses WHERE $where UNION ALL SELECT 'Refund' kind,amount,reason method,created_at,'REF-'||id reference FROM refunds WHERE $where ORDER BY created_at DESC",[...args,...args,...args]);
+  }
+  Future<String> exportTransactionsCsv({DateTime? from,DateTime? to}) async {
+    final clauses=<String>[];final args=<Object?>[];
+    if(from!=null){clauses.add('substr(s.created_at,1,10)>=?');args.add(dayKey(from));}
+    if(to!=null){clauses.add('substr(s.created_at,1,10)<=?');args.add(dayKey(to));}
+    final where=clauses.isEmpty?'1=1':clauses.join(' AND ');
+    final data=await db.rawQuery('SELECT s.ref,s.created_at,c.name customer,s.subtotal,s.discount,s.total,s.paid,s.balance,s.status FROM sales s LEFT JOIN customers c ON c.id=s.customer_id WHERE $where ORDER BY s.id DESC',args);
+    String cell(Object? v)=>'"'+(v?.toString()??'').replaceAll('"','""')+'"';
+    final csv=[['Reference','Date','Customer','Subtotal','Discount','Total','Paid','Balance','Status'],...data.map((r)=>['ref','created_at','customer','subtotal','discount','total','paid','balance','status'].map((k)=>r[k]).toList())].map((r)=>r.map(cell).join(',')).join('\n');
+    final root=await getApplicationDocumentsDirectory();final dir=Directory(p.join(root.path,'CHESSE Drink Store Manager','Exported Reports'));await dir.create(recursive:true);
+    final file=File(p.join(dir.path,'sales_transactions_${DateTime.now().millisecondsSinceEpoch}.csv'));await file.writeAsString(csv,flush:true);return file.path;
   }
 }
 
@@ -317,7 +417,7 @@ class CustomerProfilePage extends StatelessWidget {
     final rows=s.data??[];
     return Column(children:rows.map((r)=>Card(child:ListTile(title:Text(r['ref'].toString()+' · '+money.format(r['total'])),subtitle:Text('Paid '+money.format(r['paid'])+' · Balance '+money.format(r['balance']))))).toList());
    }),
-   FutureBuilder<List<Map<String,Object?>>>(future:StoreDb.instance.db.rawQuery("SELECT crate_type,SUM(CASE WHEN lower(kind) IN ('issued','owed','charge') THEN qty WHEN lower(kind) IN ('returned','settled') THEN -qty ELSE 0 END) balance FROM crate_ledger WHERE customer_id=? GROUP BY lower(crate_type) HAVING balance>0",[id]),builder:(ctx,s){
+   FutureBuilder<List<Map<String,Object?>>>(future:StoreDb.instance.db.rawQuery("SELECT crate_type,SUM(CASE WHEN lower(kind) IN ('issued','owed') THEN qty WHEN lower(kind) IN ('returned','settled') THEN -qty ELSE 0 END) balance FROM crate_ledger WHERE customer_id=? GROUP BY lower(crate_type) HAVING balance>0",[id]),builder:(ctx,s){
     final rows=s.data??[];
     return Column(children:rows.map((r)=>ListTile(title:Text(r['crate_type'].toString()),trailing:Text(r['balance'].toString()+' owed'))).toList());
    })
