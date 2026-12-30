@@ -1,0 +1,49 @@
+name: Validate CHESSE Drink Store Manager Source
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'patched-main.dart'
+      - 'CHESSE_Drink_Store_Manager_Source.zip'
+      - '.github/workflows/validate-source.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract Flutter project
+        run: |
+          mkdir -p app
+          unzip -q CHESSE_Drink_Store_Manager_Source.zip -d app
+          test -f app/chesse_drink_store_manager/pubspec.yaml
+      - name: Apply source entrypoint
+        working-directory: app/chesse_drink_store_manager
+        run: cp ../../patched-main.dart lib/main.dart
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.38.5'
+          cache: true
+      - name: Generate Android project files
+        working-directory: app/chesse_drink_store_manager
+        run: flutter create --platforms=android --org com.chesse.drinkstore .
+      - name: Add required document and sharing packages
+        working-directory: app/chesse_drink_store_manager
+        run: flutter pub add pdf printing share_plus
+      - name: Install dependencies
+        working-directory: app/chesse_drink_store_manager
+        run: flutter pub get
+      - name: Static analysis only (no APK build)
+        working-directory: app/chesse_drink_store_manager
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
