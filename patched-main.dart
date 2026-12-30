@@ -200,63 +200,179 @@ class FormFieldSpec{const FormFieldSpec(this.key,this.label,{this.required=true,
 Widget empty(String text)=>Center(child:Column(mainAxisSize:MainAxisSize.min,children:[const Icon(Icons.inbox_outlined,size:42,color:Colors.grey),const SizedBox(height:8),Text(text,style:const TextStyle(color:Colors.grey))]));
 class DataList extends StatelessWidget{const DataList({super.key,required this.future,required this.builder,required this.emptyText});final Future<List<Map<String,Object?>>> future;final Widget Function(BuildContext,Map<String,Object?>) builder;final String emptyText;@override Widget build(BuildContext c)=>FutureBuilder(future:future,builder:(c,s){if(s.connectionState!=ConnectionState.done)return const Center(child:CircularProgressIndicator());if(s.hasError)return Center(child:Text('Error: ${s.error}'));final rows=s.data??[];if(rows.isEmpty)return empty(emptyText);return ListView.separated(itemCount:rows.length,separatorBuilder:(_,__)=>const SizedBox(height:8),itemBuilder:(c,i)=>builder(c,rows[i]));});}
 
-class CustomersPage extends StatefulWidget{const CustomersPage({super.key});@override State<CustomersPage>createState()=>_CustomersPageState();}
-class _CustomersPageState extends State<CustomersPage>{
- @override Widget build(BuildContext c)=>PageShell(title:'Customers',action:IconButton.filled(onPressed:()=>showForm(c,'Add customer',[const FormFieldSpec('name','Customer name'),const FormFieldSpec('phone','Phone',required:false),const FormFieldSpec('address','Address',required:false),const FormFieldSpec('category','Category',required:false),const FormFieldSpec('notes','Notes',required:false)],(v)async{await StoreDb.instance.addCustomer(v);setState((){});}),icon:const Icon(Icons.add)),child:DataList(future:StoreDb.instance.rows('customers'),emptyText:'No customers added.',builder:(ctx,r)=>Card(child:ListTile(leading:CircleAvatar(child:Text(r['name'].toString().substring(0,1).toUpperCase())),title:Text(r['name'].toString(),style:const TextStyle(fontWeight:FontWeight.bold)),subtitle:Text((r['phone']??'No phone').toString()+' · ID '+r['id'].toString()),trailing:const Icon(Icons.chevron_right),onTap:()=>Navigator.push(ctx,MaterialPageRoute(builder:(_)=>CustomerProfilePage(customer:r)))))));
+
+class CustomersPage extends StatefulWidget {
+ const CustomersPage({super.key});
+ @override State<CustomersPage> createState()=>_CustomersPageState();
+}
+class _CustomersPageState extends State<CustomersPage> {
+ String query='';
+ @override Widget build(BuildContext c) => PageShell(title:'Customers',
+  action:IconButton.filled(onPressed:()=>showForm(c,'Add customer',[
+   const FormFieldSpec('name','Customer name'),
+   const FormFieldSpec('phone','Phone',required:false),
+   const FormFieldSpec('address','Address',required:false),
+   const FormFieldSpec('category','Category',required:false),
+   const FormFieldSpec('notes','Notes',required:false)
+  ],(v)async{await StoreDb.instance.addCustomer(v);setState((){});}),icon:const Icon(Icons.add)),
+  child:Column(children:[
+   TextField(decoration:const InputDecoration(prefixIcon:Icon(Icons.search),hintText:'Search customers',border:OutlineInputBorder()),onChanged:(v)=>setState(()=>query=v)),
+   Expanded(child:FutureBuilder<List<Map<String,Object?>>>(future:StoreDb.instance.rows('customers'),builder:(ctx,s){
+    if(s.connectionState!=ConnectionState.done)return const Center(child:CircularProgressIndicator());
+    final rows=(s.data??[]).where((r)=>(r['name'].toString()+' '+(r['phone']??'').toString()).toLowerCase().contains(query.toLowerCase())).toList();
+    if(rows.isEmpty)return empty('No customers found.');
+    return ListView.builder(itemCount:rows.length,itemBuilder:(ctx,i){
+     final r=rows[i];
+     return Card(child:ListTile(title:Text(r['name'].toString()),subtitle:Text((r['phone']??'No phone').toString()),onTap:()=>Navigator.push(ctx,MaterialPageRoute(builder:(_)=>CustomerProfilePage(customer:r)))));
+    });
+   }))
+  ]));
+}
+class CustomerProfilePage extends StatelessWidget {
+ const CustomerProfilePage({super.key,required this.customer});
+ final Map<String,Object?> customer;
+ @override Widget build(BuildContext c) {
+  final id=customer['id'] as int;
+  return Scaffold(appBar:AppBar(title:Text(customer['name'].toString())),body:ListView(padding:const EdgeInsets.all(16),children:[
+   Card(child:ListTile(title:Text(customer['name'].toString()),subtitle:Text((customer['phone']??'').toString()+' · '+(customer['address']??'').toString()))),
+   FutureBuilder<List<Map<String,Object?>>>(future:StoreDb.instance.customerStatement(id),builder:(ctx,s){
+    if(s.connectionState!=ConnectionState.done)return const LinearProgressIndicator();
+    final rows=s.data??[];
+    return Column(children:rows.map((r)=>Card(child:ListTile(title:Text(r['ref'].toString()+' · '+money.format(r['total'])),subtitle:Text('Paid '+money.format(r['paid'])+' · Balance '+money.format(r['balance']))))).toList());
+   }),
+   FutureBuilder<List<Map<String,Object?>>>(future:StoreDb.instance.db.rawQuery("SELECT crate_type,SUM(CASE WHEN lower(kind) IN ('issued','owed','charge') THEN qty WHEN lower(kind) IN ('returned','settled') THEN -qty ELSE 0 END) balance FROM crate_ledger WHERE customer_id=? GROUP BY lower(crate_type) HAVING balance>0",[id]),builder:(ctx,s){
+    final rows=s.data??[];
+    return Column(children:rows.map((r)=>ListTile(title:Text(r['crate_type'].toString()),trailing:Text(r['balance'].toString()+' owed'))).toList());
+   })
+  ]));
  }
 }
-class CustomerProfilePage extends StatelessWidget{
- const CustomerProfilePage({super.key,required this.customer});final Map<String,Object?> customer;
- @override Widget build(BuildContext c){final id=customer['id'] as int;return Scaffold(appBar:AppBar(title:Text(customer['name'].toString())),body:ListView(padding:const EdgeInsets.all(16),children:[
-  Card(child:Padding(padding:const EdgeInsets.all(16),child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[Text(customer['name'].toString(),style:Theme.of(c).textTheme.titleLarge),Text((customer['phone']??'No phone').toString()),Text((customer['address']??'No address').toString()),Text('Category: '+(customer['category']??'Regular').toString()),Text('Notes: '+(customer['notes']??'').toString())]))),
-  FutureBuilder(future:StoreDb.instance.db.rawQuery("SELECT COALESCE(SUM(balance),0) debt,COALESCE(SUM(total),0) purchases FROM sales WHERE customer_id=? AND status!='reversed'",[id]),builder:(ctx,s){final row=s.data?.first;final debt=(row?['debt'] as num?)?.toDouble()??0;final purchases=(row?['purchases'] as num?)?.toDouble()??0;return Card(child:Padding(padding:const EdgeInsets.all(16),child:Row(children:[Expanded(child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[const Text('Money owed'),Text(money.format(debt),style:const TextStyle(fontSize:20,fontWeight:FontWeight.w900))])),Expanded(child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[const Text('Lifetime purchases'),Text(money.format(purchases),style:const TextStyle(fontSize:20,fontWeight:FontWeight.w900))]))])));}),
-  const Padding(padding:EdgeInsets.all(12),child:Text('SALES HISTORY',style:TextStyle(fontWeight:FontWeight.bold))),
-  FutureBuilder(future:StoreDb.instance.customerStatement(id),builder:(ctx,s){if(s.connectionState!=ConnectionState.done)return const LinearProgressIndicator();final rows=s.data??[];if(rows.isEmpty)return empty('No sales for this customer.');return Column(children:rows.map((r)=>Card(child:ListTile(title:Text(r['ref'].toString()+' · '+money.format(r['total'])),subtitle:Text(r['created_at'].toString()+' · Paid '+money.format(r['paid'])),trailing:Text(money.format(r['balance']))))).toList());}),
-  const Padding(padding:EdgeInsets.all(12),child:Text('CRATE BALANCES',style:TextStyle(fontWeight:FontWeight.bold))),
-  FutureBuilder(future:StoreDb.instance.db.rawQuery("SELECT crate_type,SUM(CASE WHEN lower(kind) IN ('issued','owed','charge') THEN qty WHEN lower(kind) IN ('returned','settled') THEN -qty ELSE 0 END) balance FROM crate_ledger WHERE customer_id=? GROUP BY lower(crate_type) HAVING balance>0",[id]),builder:(ctx,s){final rows=s.data??[];if(rows.isEmpty)return const Text('No outstanding crates.');return Column(children:rows.map((r)=>ListTile(leading:const Icon(Icons.inventory_2),title:Text(r['crate_type'].toString()),trailing:Text(r['balance'].toString()+' crates owed'))).toList());})
- ]));}
+class InventoryPage extends StatefulWidget {
+ const InventoryPage({super.key});
+ @override State<InventoryPage> createState()=>_InventoryPageState();
 }
-class InventoryPage extends StatefulWidget{const InventoryPage({super.key});@override State<InventoryPage>createState()=>_InventoryPageState();}
-class _InventoryPageState extends State<InventoryPage>{
- Future<void> movement(BuildContext c,Map<String,Object?> product,bool receive)async{
-  await showForm(c,receive?'Receive stock':'Stock adjustment',[const FormFieldSpec('qty','Bottle quantity',number:true),const FormFieldSpec('note','Reason / supplier',required:false)],(v)async{
+class _InventoryPageState extends State<InventoryPage> {
+ Future<void> move(Map<String,Object?> product,bool receive) async {
+  await showForm(context,receive?'Receive stock':'Adjust stock',[const FormFieldSpec('qty','Bottle quantity',number:true),const FormFieldSpec('note','Note',required:false)],(v)async{
    final qty=int.parse(v['qty']!);if(qty<=0)throw Exception('Quantity must be positive.');
-   await StoreDb.instance.db.transaction((txn)async{final row=(await txn.query('products',where:'id=?',whereArgs:[product['id']])).first;final current=row['stock_bottles'] as int;final next=receive?current+qty:current-qty;if(next<0)throw Exception('Stock cannot become negative.');await txn.update('products',{'stock_bottles':next},where:'id=?',whereArgs:[product['id']]);await txn.insert('stock_movements',{'product_id':product['id'],'qty_bottles':receive?qty:-qty,'kind':receive?'purchase':'adjustment','reference':'STK-'+DateTime.now().millisecondsSinceEpoch.toString(),'created_at':stamp(),'note':v['note']});await txn.insert('activity',{'action':receive?'Stock received':'Stock adjusted','details':product['name'].toString()+' · '+qty.toString()+' bottles','created_at':stamp()});});setState((){});
+   await StoreDb.instance.db.transaction((txn)async{
+    final row=(await txn.query('products',where:'id=?',whereArgs:[product['id']])).first;
+    final old=row['stock_bottles'] as int;final next=receive?old+qty:old-qty;
+    if(next<0)throw Exception('Stock cannot become negative.');
+    await txn.update('products',{'stock_bottles':next},where:'id=?',whereArgs:[product['id']]);
+    await txn.insert('stock_movements',{'product_id':product['id'],'qty_bottles':receive?qty:-qty,'kind':receive?'purchase':'adjustment','created_at':stamp(),'note':v['note']});
+   });
+   if(mounted)setState((){});
   });
  }
- @override Widget build(BuildContext c)=>PageShell(title:'Inventory',action:IconButton.filled(onPressed:()=>showForm(c,'Add drink',[const FormFieldSpec('name','Product name'),const FormFieldSpec('brand','Brand',required:false),const FormFieldSpec('category','Category',required:false),const FormFieldSpec('stock_bottles','Opening stock (bottles)',number:true),const FormFieldSpec('bottles_per_pack','Bottles per pack',number:true,initial:'6'),const FormFieldSpec('packs_per_crate','Packs per crate',number:true,initial:'4'),const FormFieldSpec('cost_price','Cost price per bottle',number:true),const FormFieldSpec('sell_price','Selling price per bottle',number:true),const FormFieldSpec('crate_price','Selling price per crate',number:true),const FormFieldSpec('low_stock','Low stock alert (bottles)',number:true,initial:'12')],(v)async{final stock=int.tryParse(v['stock_bottles']!)??0;final id=await StoreDb.instance.addProduct({'name':v['name'],'brand':v['brand'],'category':v['category'],'unit':'crate','stock_bottles':stock,'bottles_per_pack':int.tryParse(v['bottles_per_pack']!)??6,'packs_per_crate':int.tryParse(v['packs_per_crate']!)??4,'cost_price':double.tryParse(v['cost_price']!)??0,'sell_price':double.tryParse(v['sell_price']!)??0,'crate_price':double.tryParse(v['crate_price']!)??0,'low_stock':int.tryParse(v['low_stock']!)??12,'archived':0});if(stock>0)await StoreDb.instance.db.insert('stock_movements',{'product_id':id,'qty_bottles':stock,'kind':'opening','created_at':stamp()});}),icon:const Icon(Icons.add)),child:DataList(future:StoreDb.instance.rows('products',where:'archived=0'),emptyText:'No products yet.',builder:(ctx,r){final stock=r['stock_bottles'] as int;final factor=(r['bottles_per_pack'] as int)*(r['packs_per_crate'] as int);return Card(child:ListTile(title:Text(r['name'].toString()),subtitle:Text('Product ID '+r['id'].toString()+' · '+(stock~/factor).toString()+' crates + '+(stock%factor).toString()+' bottles\nCost '+money.format(r['cost_price'])+' · Sell '+money.format(r['sell_price']),),isThreeLine:true,trailing:PopupMenuButton<String>(onSelected:(v)=>movement(ctx,r,v=='receive'),itemBuilder:(_)=>const [PopupMenuItem(value:'receive',child:Text('Receive stock')),PopupMenuItem(value:'adjust',child:Text('Adjust / damaged'))])));}));
+ @override Widget build(BuildContext c)=>PageShell(title:'Inventory',action:IconButton.filled(onPressed:()=>showForm(c,'Add product',[
+  const FormFieldSpec('name','Product name'),const FormFieldSpec('brand','Brand',required:false),
+  const FormFieldSpec('stock_bottles','Opening stock in bottles',number:true),
+  const FormFieldSpec('bottles_per_pack','Bottles per pack',number:true,initial:'6'),
+  const FormFieldSpec('packs_per_crate','Packs per crate',number:true,initial:'4'),
+  const FormFieldSpec('cost_price','Cost per bottle',number:true),const FormFieldSpec('sell_price','Selling price per bottle',number:true),
+  const FormFieldSpec('crate_price','Selling price per crate',number:true)
+ ],(v)async{
+  final stock=int.parse(v['stock_bottles']!);
+  final id=await StoreDb.instance.addProduct({'name':v['name'],'brand':v['brand'],'unit':'crate','stock_bottles':stock,'bottles_per_pack':int.parse(v['bottles_per_pack']!),'packs_per_crate':int.parse(v['packs_per_crate']!),'cost_price':double.parse(v['cost_price']!),'sell_price':double.parse(v['sell_price']!),'crate_price':double.parse(v['crate_price']!),'low_stock':12,'archived':0});
+  if(stock>0)await StoreDb.instance.db.insert('stock_movements',{'product_id':id,'qty_bottles':stock,'kind':'opening','created_at':stamp()});
+  if(mounted)setState((){});
+ }),icon:const Icon(Icons.add)),child:DataList(future:StoreDb.instance.rows('products',where:'archived=0'),emptyText:'No products yet.',builder:(ctx,r)=>Card(child:ListTile(title:Text(r['name'].toString()),subtitle:Text(r['stock_bottles'].toString()+' bottles'),trailing:PopupMenuButton<String>(onSelected:(v)=>move(r,v=='receive'),itemBuilder:(_)=>const [PopupMenuItem(value:'receive',child:Text('Receive stock')),PopupMenuItem(value:'adjust',child:Text('Adjust stock'))])))));
+}
+class SalesPage extends StatefulWidget {
+ const SalesPage({super.key,required this.onDone});
+ final VoidCallback onDone;
+ @override State<SalesPage> createState()=>_SalesPageState();
+}
+class _SalesPageState extends State<SalesPage> {
+ Future<void> newSale(BuildContext c) async {
+  final products=await StoreDb.instance.rows('products',where:'archived=0');
+  final customers=await StoreDb.instance.rows('customers');
+  if(!c.mounted)return;
+  if(products.isEmpty){ScaffoldMessenger.of(c).showSnackBar(const SnackBar(content:Text('Add products first.')));return;}
+  int? customerId;int productId=products.first['id'] as int;String unit='bottle';String method='Cash';
+  final qty=TextEditingController(text:'1');final price=TextEditingController(text:(products.first['sell_price'] as num).toString());final paid=TextEditingController(text:'0');
+  await showDialog(context:c,builder:(ctx)=>StatefulBuilder(builder:(ctx,setD)=>AlertDialog(title:const Text('New sale'),content:SizedBox(width:400,child:Column(mainAxisSize:MainAxisSize.min,children:[
+   DropdownButtonFormField<int?>(value:customerId,items:[const DropdownMenuItem<int?>(value:null,child:Text('Walk-in')),...customers.map((x)=>DropdownMenuItem<int?>(value:x['id'] as int,child:Text(x['name'].toString())))],onChanged:(v)=>setD(()=>customerId=v)),
+   DropdownButtonFormField<int>(value:productId,items:products.map((x)=>DropdownMenuItem<int>(value:x['id'] as int,child:Text(x['name'].toString()))).toList(),onChanged:(v)=>setD(()=>productId=v!)),
+   DropdownButtonFormField<String>(value:unit,items:const ['bottle','pack','crate'].map((x)=>DropdownMenuItem(value:x,child:Text(x))).toList(),onChanged:(v)=>setD(()=>unit=v??'bottle')),
+   TextField(controller:qty,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Quantity')),
+   TextField(controller:price,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Unit price')),
+   TextField(controller:paid,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Amount paid'))
+  ])),actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('Cancel')),FilledButton(onPressed:()async{try{
+   final q=double.parse(qty.text);final p=double.parse(price.text);final received=double.parse(paid.text);final pr=products.firstWhere((x)=>x['id']==productId);
+   await StoreDb.instance.recordSale(customerId:customerId,lines:[CartLine(productId,pr['name'].toString(),q,unit,p)],paid:received,method:method);
+   if(ctx.mounted)Navigator.pop(ctx);if(c.mounted){setState((){});widget.onDone();}
+  }catch(e){if(ctx.mounted)ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content:Text(e.toString())));}},child:const Text('Complete sale'))])));
+  qty.dispose();price.dispose();paid.dispose();
+ }
+ @override Widget build(BuildContext c)=>PageShell(title:'Sales',action:FilledButton.icon(onPressed:()=>newSale(c),icon:const Icon(Icons.add),label:const Text('New sale')),child:DataList(future:StoreDb.instance.rows('sales'),emptyText:'No sales yet.',builder:(ctx,r)=>Card(child:ListTile(title:Text(r['ref'].toString()+' · '+money.format(r['total'])),subtitle:Text('Paid '+money.format(r['paid'])+' · Balance '+money.format(r['balance']))))));
+}
+class CratesPage extends StatefulWidget {const CratesPage({super.key});@override State<CratesPage> createState()=>_CratesPageState();}
+class _CratesPageState extends State<CratesPage> {
+ @override Widget build(BuildContext c)=>PageShell(title:'Crate management',action:IconButton.filled(onPressed:()=>showForm(c,'Crate movement',[
+  const FormFieldSpec('customer_id','Customer ID',number:true),const FormFieldSpec('crate_type','Crate type'),const FormFieldSpec('qty','Quantity',number:true),
+  const FormFieldSpec('kind','issued / owed / returned / settled'),const FormFieldSpec('value','Value',number:true,required:false,initial:'0'),const FormFieldSpec('note','Note',required:false)
+ ],(v)async{await StoreDb.instance.addCrate(customerId:int.parse(v['customer_id']!),type:v['crate_type']!,qty:int.parse(v['qty']!),kind:v['kind']!,value:double.tryParse(v['value']!)??0,note:v['note']);if(mounted)setState((){});}),icon:const Icon(Icons.add)),child:FutureBuilder<List<Map<String,Object?>>>(future:StoreDb.instance.crateBalances(),builder:(ctx,s){
+  if(s.connectionState!=ConnectionState.done)return const Center(child:CircularProgressIndicator());
+  final rows=s.data??[];if(rows.isEmpty)return empty('No outstanding crates.');
+  return ListView(children:rows.map((r)=>Card(child:ListTile(title:Text(r['customer_name'].toString()),subtitle:Text(r['crate_type'].toString()),trailing:Text(r['balance'].toString()+' owed')))).toList());
+ }));
+}
+class BookingsPage extends StatefulWidget {const BookingsPage({super.key});@override State<BookingsPage> createState()=>_BookingsPageState();}
+class _BookingsPageState extends State<BookingsPage> {
+ Future<void> addBooking(BuildContext c) async {
+  final customers=await StoreDb.instance.rows('customers');final products=await StoreDb.instance.rows('products',where:'archived=0');
+  if(!c.mounted)return;if(customers.isEmpty||products.isEmpty){ScaffoldMessenger.of(c).showSnackBar(const SnackBar(content:Text('Add a customer and product first.')));return;}
+  await showForm(c,'New booking',[const FormFieldSpec('customer_id','Customer ID',number:true),const FormFieldSpec('product_id','Product ID',number:true),const FormFieldSpec('qty','Quantity',number:true),const FormFieldSpec('unit','Unit',initial:'crate'),const FormFieldSpec('unit_price','Unit price',number:true),const FormFieldSpec('required_date','Required date',initial:'2026-12-30'),const FormFieldSpec('deposit','Deposit',number:true,initial:'0'),const FormFieldSpec('notes','Notes',required:false)],(v)async{
+   final q=double.parse(v['qty']!);final p=double.parse(v['unit_price']!);final d=double.parse(v['deposit']!);final total=q*p;
+   if(q<=0||d<0||d>total)throw Exception('Check quantity and deposit.');
+   final id=await StoreDb.instance.db.insert('bookings',{'customer_id':int.parse(v['customer_id']!),'ref':'BKG-'+DateTime.now().millisecondsSinceEpoch.toString(),'required_date':v['required_date'],'status':'Pending','total':total,'deposit':d,'notes':v['notes'],'created_at':stamp()});
+   await StoreDb.instance.db.insert('booking_items',{'booking_id':id,'product_id':int.parse(v['product_id']!),'qty':q,'unit':v['unit']!.toLowerCase(),'unit_price':p});
+   if(mounted)setState((){});
+  });
+ }
+ @override Widget build(BuildContext c)=>PageShell(title:'Bookings',action:IconButton.filled(onPressed:()=>addBooking(c),icon:const Icon(Icons.add)),child:DataList(future:StoreDb.instance.rows('bookings'),emptyText:'No bookings yet.',builder:(ctx,r)=>Card(child:ListTile(title:Text(r['ref'].toString()+' · '+money.format(r['total'])),subtitle:Text('Customer #'+r['customer_id'].toString()+' · '+r['required_date'].toString()),trailing:PopupMenuButton<String>(onSelected:(v)async{try{if(v=='Collected'){await StoreDb.instance.fulfillBooking(r['id'] as int);}else{await StoreDb.instance.db.update('bookings',{'status':v},where:'id=?',whereArgs:[r['id']]);}if(mounted)setState((){});}catch(e){ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content:Text(e.toString())));}},itemBuilder:(_)=>['Pending','Confirmed','Ready','Collected','Cancelled'].map((v)=>PopupMenuItem(value:v,child:Text(v))).toList())))));
+}
+class RequestsPage extends StatefulWidget {const RequestsPage({super.key});@override State<RequestsPage> createState()=>_RequestsPageState();}
+class _RequestsPageState extends State<RequestsPage> {
+ Future<void> addRequest(BuildContext c) async {
+  final customers=await StoreDb.instance.rows('customers');if(!c.mounted)return;if(customers.isEmpty){ScaffoldMessenger.of(c).showSnackBar(const SnackBar(content:Text('Add a customer first.')));return;}
+  await showForm(c,'Product request',[const FormFieldSpec('customer_id','Customer ID',number:true),const FormFieldSpec('product_name','Product requested'),const FormFieldSpec('qty','Quantity',number:true),const FormFieldSpec('unit','Unit',initial:'crate'),const FormFieldSpec('required_date','Required date',required:false),const FormFieldSpec('notes','Notes',required:false)],(v)async{
+   final q=double.parse(v['qty']!);if(q<=0)throw Exception('Quantity must be positive.');
+   final id=await StoreDb.instance.db.insert('requests',{'customer_id':int.parse(v['customer_id']!),'ref':'REQ-'+DateTime.now().millisecondsSinceEpoch.toString(),'required_date':v['required_date'],'status':'Pending','notes':v['notes'],'created_at':stamp()});
+   await StoreDb.instance.db.insert('request_items',{'request_id':id,'product_name':v['product_name'],'qty':q,'unit':v['unit']});
+   if(mounted)setState((){});
+  });
+ }
+ @override Widget build(BuildContext c)=>PageShell(title:'Customer requests',action:IconButton.filled(onPressed:()=>addRequest(c),icon:const Icon(Icons.add)),child:DataList(future:StoreDb.instance.rows('requests'),emptyText:'No requests.',builder:(ctx,r)=>Card(child:ListTile(title:Text(r['ref'].toString()+' · Customer #'+r['customer_id'].toString()),subtitle:Text((r['notes']??'').toString()),trailing:PopupMenuButton<String>(onSelected:(v)async{await StoreDb.instance.db.update('requests',{'status':v},where:'id=?',whereArgs:[r['id']]);if(mounted)setState((){});},itemBuilder:(_)=>['Pending','Approved','Rejected','Converted'].map((v)=>PopupMenuItem(value:v,child:Text(v))).toList())))));
+}
+class DebtsPage extends StatefulWidget {const DebtsPage({super.key});@override State<DebtsPage> createState()=>_DebtsPageState();}
+class _DebtsPageState extends State<DebtsPage> {
+ @override Widget build(BuildContext c)=>PageShell(title:'Customer debts',child:DataList(future:StoreDb.instance.rows('sales',where:'balance>0 AND status!=?',args:['reversed']),emptyText:'No debts.',builder:(ctx,r)=>Card(child:ListTile(title:Text(r['ref'].toString()+' · '+money.format(r['balance'])),subtitle:Text('Customer #'+r['customer_id'].toString()),trailing:IconButton(icon:const Icon(Icons.add_card),onPressed:()=>showForm(ctx,'Receive repayment',[const FormFieldSpec('amount','Amount',number:true),const FormFieldSpec('method','Method',initial:'Cash')],(v)async{await StoreDb.instance.addPayment(r['id'] as int,r['customer_id'] as int?,double.parse(v['amount']!),v['method']!);if(mounted)setState((){});}))))));
  }
 }
-class SalesPage extends StatefulWidget{const SalesPage({super.key,required this.onDone});final VoidCallback onDone;@override State<SalesPage>createState()=>_SalesPageState();}
-class _SalesPageState extends State<SalesPage>{
- Future<void> newSale(BuildContext c)async{
-  final products=await StoreDb.instance.rows('products',where:'archived=0');if(!c.mounted)return;if(products.isEmpty){ScaffoldMessenger.of(c).showSnackBar(const SnackBar(content:Text('Add products first.')));return;}
-  await showForm(c,'New sale',[const FormFieldSpec('customer_id','Customer ID (blank for walk-in)',required:false,number:true),const FormFieldSpec('product_id','Product ID (shown in Inventory)',number:true,initial:'1'),const FormFieldSpec('qty','Quantity',number:true,initial:'1'),const FormFieldSpec('unit','Unit: bottle / pack / crate',initial:'bottle'),const FormFieldSpec('unit_price','Unit price (₦)',number:true),const FormFieldSpec('paid','Amount received (₦)',number:true,initial:'0'),const FormFieldSpec('method','Payment method',initial:'Cash')],(v)async{final product=products.firstWhere((p)=>(p['id'] as int)==int.parse(v['product_id']!),orElse:()=>throw Exception('Product ID not found.'));await StoreDb.instance.recordSale(customerId:int.tryParse(v['customer_id']!),lines:[CartLine(product['id'] as int,product['name'].toString(),double.parse(v['qty']!),v['unit']!.toLowerCase(),double.parse(v['unit_price']!))],paid:double.parse(v['paid']!),method:v['method']!);widget.onDone();setState((){});});
- }
- @override Widget build(BuildContext c)=>PageShell(title:'Point of sale',action:FilledButton.icon(onPressed:()=>newSale(c),icon:const Icon(Icons.add),label:const Text('New sale')),child:DataList(future:StoreDb.instance.rows('sales'),emptyText:'No sales recorded.',builder:(ctx,r)=>Card(child:ListTile(title:Text(r['ref'].toString()+' · '+money.format(r['total'])),subtitle:Text(r['created_at'].toString()+' · Paid '+money.format(r['paid'])+' · Balance '+money.format(r['balance'])),trailing:Text(r['status'].toString())))));
+class ExpensesPage extends StatefulWidget {const ExpensesPage({super.key});@override State<ExpensesPage> createState()=>_ExpensesPageState();}
+class _ExpensesPageState extends State<ExpensesPage> {
+ @override Widget build(BuildContext c)=>PageShell(title:'Expenses',action:IconButton.filled(onPressed:()=>showForm(c,'Record expense',[const FormFieldSpec('category','Category'),const FormFieldSpec('amount','Amount',number:true),const FormFieldSpec('note','Description',required:false)],(v)async{await StoreDb.instance.addExpense(v['category']!,double.parse(v['amount']!),v['note']??'');if(mounted)setState((){});}),icon:const Icon(Icons.add)),child:DataList(future:StoreDb.instance.rows('expenses'),emptyText:'No expenses.',builder:(ctx,r)=>Card(child:ListTile(title:Text(r['category'].toString()+' · '+money.format(r['amount'])),subtitle:Text((r['note']??'').toString())))));
  }
 }
-class CratesPage extends StatefulWidget{const CratesPage({super.key});@override State<CratesPage>createState()=>_CratesPageState();}
-class _CratesPageState extends State<CratesPage>{
- @override Widget build(BuildContext c)=>PageShell(title:'Crate management',action:IconButton.filled(onPressed:()=>showForm(c,'Record crate movement',[const FormFieldSpec('customer_id','Customer ID (shown in Customers)',number:true),const FormFieldSpec('crate_type','Crate type / brand'),const FormFieldSpec('qty','Quantity',number:true),const FormFieldSpec('kind','issued / owed / returned / settled'),const FormFieldSpec('value','Money value (₦)',number:true,required:false,initial:'0'),const FormFieldSpec('note','Note',required:false)],(v)async{await StoreDb.instance.addCrate(customerId:int.parse(v['customer_id']!),type:v['crate_type']!,qty:int.parse(v['qty']!),kind:v['kind']!,value:double.tryParse(v['value']!)??0,note:v['note']);setState((){});}),icon:const Icon(Icons.add)),child:Column(children:[const Card(child:Padding(padding:EdgeInsets.all(12),child:Text('Crates are separate from money debt. Returns and settlements are validated against the customer’s balance for that crate type.'))),Expanded(child:FutureBuilder(future:StoreDb.instance.crateBalances(),builder:(ctx,s){if(s.connectionState!=ConnectionState.done)return const Center(child:CircularProgressIndicator());if(s.hasError)return Text(s.error.toString());final rows=s.data??[];if(rows.isEmpty)return empty('No outstanding crate balances.');return ListView.builder(itemCount:rows.length,itemBuilder:(ctx,i){final r=rows[i];return Card(child:ListTile(title:Text(r['customer_name'].toString()),subtitle:Text(r['crate_type'].toString()),trailing:Text(r['balance'].toString()+' owed')));});}))]));
- }
+class ReportsPage extends StatefulWidget {const ReportsPage({super.key});@override State<ReportsPage> createState()=>_ReportsPageState();}
+class _ReportsPageState extends State<ReportsPage> {
+ Map<String,double> data={};
+ @override void initState(){super.initState();load();}
+ Future<void> load()async{final v=await StoreDb.instance.summary();if(mounted)setState(()=>data=v);}
+ @override Widget build(BuildContext c)=>PageShell(title:'Reports',action:IconButton(onPressed:load,icon:const Icon(Icons.refresh)),child:ListView(children:[
+  Card(child:Padding(padding:const EdgeInsets.all(16),child:Column(children:[
+   reportRow('Sales',money.format(data['sales']??0)),reportRow('Cash received',money.format(data['paid']??0)),
+   reportRow('Money owed',money.format(data['debt']??0)),reportRow('Crates owed',(data['crateDebt']??0).toInt().toString()),
+   reportRow('Expenses',money.format(data['expenses']??0))
+  ]))),
+  Card(child:ListTile(leading:const Icon(Icons.backup),title:const Text('Create backup',onTap:null))),
+  Card(child:ListTile(leading:const Icon(Icons.history),title:const Text('Activity history'),onTap:()=>Navigator.push(c,MaterialPageRoute(builder:(_)=>const ActivityPage()))))
+ ]));
 }
-class BookingsPage extends StatefulWidget{const BookingsPage({super.key});@override State<BookingsPage>createState()=>_BookingsPageState();}
-class _BookingsPageState extends State<BookingsPage>{
- Future<void> createBooking(BuildContext c)async{await showForm(c,'New booking',[const FormFieldSpec('customer_id','Customer ID (shown in Customers)',number:true),const FormFieldSpec('product_id','Product ID (shown in Inventory)',number:true),const FormFieldSpec('qty','Quantity',number:true),const FormFieldSpec('unit','Unit: bottle / pack / crate',initial:'crate'),const FormFieldSpec('unit_price','Unit price (₦)',number:true),const FormFieldSpec('required_date','Required date YYYY-MM-DD',initial:'2026-12-30'),const FormFieldSpec('deposit','Deposit (₦)',number:true,initial:'0'),const FormFieldSpec('notes','Notes',required:false)],(v)async{final total=double.parse(v['qty']!)*double.parse(v['unit_price']!);final deposit=double.parse(v['deposit']!);if(deposit<0||deposit>total)throw Exception('Deposit cannot exceed total.');final id=await StoreDb.instance.db.insert('bookings',{'customer_id':int.parse(v['customer_id']!),'ref':'BKG-'+DateTime.now().millisecondsSinceEpoch.toString(),'required_date':v['required_date'],'status':'Pending','total':total,'deposit':deposit,'notes':v['notes'],'created_at':stamp()});await StoreDb.instance.db.insert('booking_items',{'booking_id':id,'product_id':int.parse(v['product_id']!),'qty':double.parse(v['qty']!),'unit':v['unit']!.toLowerCase(),'unit_price':double.parse(v['unit_price']!)});setState((){});});}
- @override Widget build(BuildContext c)=>PageShell(title:'Bookings',action:IconButton.filled(onPressed:()=>createBooking(c),icon:const Icon(Icons.add)),child:DataList(future:StoreDb.instance.rows('bookings'),emptyText:'No bookings yet.',builder:(ctx,r)=>Card(child:ListTile(title:Text(r['ref'].toString()+' · '+money.format(r['total'])),subtitle:Text('Customer #'+r['customer_id'].toString()+' · '+r['required_date'].toString()+' · Deposit '+money.format(r['deposit'])),trailing:PopupMenuButton<String>(onSelected:(v)async{try{if(v=='Collected'){await StoreDb.instance.fulfillBooking(r['id'] as int);}else{await StoreDb.instance.db.update('bookings',{'status':v},where:'id=?',whereArgs:[r['id']]);}setState((){});}catch(e){ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content:Text(e.toString())));}},itemBuilder:(_)=>['Pending','Confirmed','Ready','Collected','Cancelled'].map((v)=>PopupMenuItem(value:v,child:Text(v))).toList())))));}
-}
-class RequestsPage extends StatefulWidget{const RequestsPage({super.key});@override State<RequestsPage>createState()=>_RequestsPageState();}
-class _RequestsPageState extends State<RequestsPage>{
- Future<void> createRequest(BuildContext c)async{await showForm(c,'New customer request',[const FormFieldSpec('customer_id','Customer ID (shown in Customers)',number:true),const FormFieldSpec('product_name','Requested product'),const FormFieldSpec('qty','Quantity',number:true),const FormFieldSpec('unit','Unit: bottle / pack / crate',initial:'crate'),const FormFieldSpec('required_date','Required date',required:false),const FormFieldSpec('notes','Notes',required:false)],(v)async{final q=double.parse(v['qty']!);if(q<=0)throw Exception('Quantity must be positive.');final id=await StoreDb.instance.db.insert('requests',{'customer_id':int.parse(v['customer_id']!),'ref':'REQ-'+DateTime.now().millisecondsSinceEpoch.toString(),'required_date':v['required_date'],'status':'Pending','notes':v['notes'],'created_at':stamp()});await StoreDb.instance.db.insert('request_items',{'request_id':id,'product_name':v['product_name'],'qty':q,'unit':v['unit']});setState((){});});}
- @override Widget build(BuildContext c)=>PageShell(title:'Customer requests',action:IconButton.filled(onPressed:()=>createRequest(c),icon:const Icon(Icons.add)),child:DataList(future:StoreDb.instance.rows('requests'),emptyText:'No requests recorded.',builder:(ctx,r)=>Card(child:ListTile(title:Text(r['ref'].toString()+' · Customer #'+r['customer_id'].toString()),subtitle:Text(r['notes'].toString()+' · '+r['required_date'].toString()),trailing:PopupMenuButton<String>(onSelected:(v)async{await StoreDb.instance.db.update('requests',{'status':v},where:'id=?',whereArgs:[r['id']]);setState((){});},itemBuilder:(_)=>['Pending','Approved','Rejected','Converted'].map((v)=>PopupMenuItem(value:v,child:Text(v))).toList())))));}
-}
-class DebtsPage extends StatefulWidget{const DebtsPage({super.key});@override State<DebtsPage>createState()=>_DebtsPageState();}
-class _DebtsPageState extends State<DebtsPage>{@override Widget build(BuildContext c)=>PageShell(title:'Customer debts',child:DataList(future:StoreDb.instance.rows('sales',where:'balance>0 AND status!=?',args:['reversed']),emptyText:'No outstanding money debts.',builder:(c,r)=>Card(child:ListTile(leading:const Icon(Icons.account_balance_wallet,color:Colors.orange),title:Text('${r['ref']} · ${money.format(r['balance'])}'),subtitle:Text('Customer #${r['customer_id']??'Walk-in'} · ${r['created_at']}'),trailing:IconButton(icon:const Icon(Icons.add_card),onPressed:()=>showForm(c,'Receive repayment',[const FormFieldSpec('amount','Amount received (₦)',number:true),const FormFieldSpec('method','Method: Cash / Transfer / POS')],(v)async{await StoreDb.instance.addPayment(r['id'] as int,r['customer_id'] as int?,double.parse(v['amount']!),v['method']!);setState((){});}))))));}
-class ExpensesPage extends StatefulWidget{const ExpensesPage({super.key});@override State<ExpensesPage>createState()=>_ExpensesPageState();}
-class _ExpensesPageState extends State<ExpensesPage>{@override Widget build(BuildContext c)=>PageShell(title:'Expenses',action:IconButton.filled(onPressed:()=>showForm(c,'Record expense',[const FormFieldSpec('category','Category'),const FormFieldSpec('amount','Amount (₦)',number:true,prefix:'₦'),const FormFieldSpec('note','Description',required:false)],(v)async{await StoreDb.instance.addExpense(v['category']!,double.parse(v['amount']!),v['note']??'');setState((){});}),icon:const Icon(Icons.add)),child:DataList(future:StoreDb.instance.rows('expenses'),emptyText:'No expenses recorded.',builder:(c,r)=>Card(child:ListTile(leading:const Icon(Icons.receipt_long),title:Text('${r['category']} · ${money.format(r['amount'])}'),subtitle:Text('${r['note']??''} · ${r['created_at']}')))));}
-class ReportsPage extends StatefulWidget{const ReportsPage({super.key});@override State<ReportsPage>createState()=>_ReportsPageState();}
-class _ReportsPageState extends State<ReportsPage>{Map<String,double>d={};@override void initState(){super.initState();load();}Future<void>load()async{final v=await StoreDb.instance.summary();if(mounted)setState(()=>d=v);}@override Widget build(BuildContext c)=>PageShell(title:'Reports & performance',action:IconButton(onPressed:load,icon:const Icon(Icons.refresh)),child:ListView(children:[Card(child:Padding(padding:const EdgeInsets.all(16),child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[const Text('TODAY',style:TextStyle(fontWeight:FontWeight.bold,letterSpacing:1)),const SizedBox(height:12),reportRow('Sales',money.format(d['sales']??0)),reportRow('Cash received',money.format(d['paid']??0)),reportRow('Credit outstanding',money.format(d['debt']??0)),reportRow('Expenses',money.format(d['expenses']??0)),const Divider(),reportRow('Cash after expenses',money.format((d['paid']??0)-(d['expenses']??0)),bold:true)]))),const SizedBox(height:12),Card(child:ListTile(leading:const Icon(Icons.backup),title:const Text('Create local backup'),subtitle:const Text('Save a timestamped database copy'),onTap:()async{await StoreDb.instance.backup();if(c.mounted)ScaffoldMessenger.of(c).showSnackBar(const SnackBar(content:Text('Backup saved in Recovery Backups.')));})),Card(child:ListTile(leading:const Icon(Icons.history),title:const Text('Recent activity'),onTap:()=>Navigator.push(c,MaterialPageRoute(builder:(_)=>const ActivityPage()))))]));}
-Widget reportRow(String a,String b,{bool bold=false})=>Padding(padding:const EdgeInsets.symmetric(vertical:5),child:Row(children:[Expanded(child:Text(a)),Text(b,style:TextStyle(fontWeight:bold?FontWeight.w900:FontWeight.w600))]));
+Widget reportRow(String a,String b)=>Padding(padding:const EdgeInsets.symmetric(vertical:6),child:Row(children:[Expanded(child:Text(a)),Text(b,style:const TextStyle(fontWeight:FontWeight.bold))]));
+
 class ActivityPage extends StatelessWidget{const ActivityPage({super.key});@override Widget build(BuildContext c)=>Scaffold(appBar:AppBar(title:const Text('Activity history')),body:Padding(padding:const EdgeInsets.all(16),child:DataList(future:StoreDb.instance.rows('activity'),emptyText:'No activity yet.',builder:(c,r)=>Card(child:ListTile(title:Text('${r['action']}'),subtitle:Text('${r['details']} · ${r['created_at']}'))))));}
 class SettingsPage extends StatelessWidget{const SettingsPage({super.key,required this.onTheme,required this.onAccent,required this.mode,required this.accent});final ValueChanged<ThemeMode>onTheme;final ValueChanged<Color>onAccent;final ThemeMode mode;final Color accent;@override Widget build(BuildContext c)=>PageShell(title:'Settings',child:ListView(children:[Card(child:ListTile(leading:const Icon(Icons.store),title:const Text('Business profile'),subtitle:const Text('Store identity and receipt details'),onTap:()=>showForm(c,'Business profile',[const FormFieldSpec('name','Store name',initial:'My Drink Store'),const FormFieldSpec('phone','Phone',required:false),const FormFieldSpec('address','Address',required:false)],(v)async{for(final e in v.entries){await StoreDb.instance.db.insert('settings',{'key':'business_${e.key}','value':e.value},conflictAlgorithm:ConflictAlgorithm.replace);}}))),Card(child:SwitchListTile(value:mode==ThemeMode.dark,title:const Text('Dark appearance'),secondary:const Icon(Icons.dark_mode),onChanged:(v)=>onTheme(v?ThemeMode.dark:ThemeMode.light))),Card(child:ListTile(leading:const Icon(Icons.palette),title:const Text('Accent colour'),subtitle:const Text('Blue · Cyan · Purple · Green'),onTap:()=>showDialog(context:c,builder:(ctx)=>AlertDialog(title:const Text('Choose accent'),content:Wrap(spacing:12,children:[blue,cyan,Colors.deepPurple,Colors.teal,Colors.orange].map((x)=>InkWell(onTap:(){onAccent(x);Navigator.pop(ctx);},child:CircleAvatar(backgroundColor:x))).toList()))))),Card(child:ListTile(leading:const Icon(Icons.backup),title:const Text('Back up database now'),onTap:()async{await StoreDb.instance.backup();if(c.mounted)ScaffoldMessenger.of(c).showSnackBar(const SnackBar(content:Text('Local backup completed.')));})),Card(child:ListTile(leading:const Icon(Icons.restore),title:const Text('Restore database backup'),onTap:()async{try{final result=await FilePicker.platform.pickFiles(type:FileType.custom,allowedExtensions:['db']);final path=result?.files.single.path;if(path==null)return;final confirmed=await showDialog<bool>(context:c,builder:(ctx)=>AlertDialog(title:const Text('Restore backup?'),content:const Text('This replaces current data.'),actions:[TextButton(onPressed:()=>Navigator.pop(ctx,false),child:const Text('Cancel')),FilledButton(onPressed:()=>Navigator.pop(ctx,true),child:const Text('Restore'))]));if(confirmed==true){await StoreDb.instance.restoreBackup(path);if(c.mounted)ScaffoldMessenger.of(c).showSnackBar(const SnackBar(content:Text('Backup restored.')));}}catch(e){if(c.mounted)ScaffoldMessenger.of(c).showSnackBar(SnackBar(content:Text(e.toString())));}})),const Padding(padding:EdgeInsets.all(16),child:Text('CHESSE Drink Store Manager v1.0.0\nPowered by CHESSE Digital Solutions',textAlign:TextAlign.center))]));}
