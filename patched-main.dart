@@ -403,7 +403,7 @@ class StoreDb {
     final data=await cashFlow(from:from,to:to);
     String cell(Object? v)=>'"'+(v?.toString()??'').replaceAll('"','""')+'"';
     final rows=<List<Object?>>[['Type','Direction','Amount','Method / Details','Date','Reference'],...data.map((r)=>[r['kind'],r['direction'],r['amount'],r['method'],r['created_at'],r['reference']])];
-    final csv=rows.map((r)=>r.map(cell).join(',')).join('\\n');
+    final csv=rows.map((r)=>r.map(cell).join(',')).join('\n');
     final root=await getApplicationDocumentsDirectory();final dir=Directory(p.join(root.path,'CHESSE Drink Store Manager','Exported Reports'));await dir.create(recursive:true);
     final file=File(p.join(dir.path,'cash_flow_${DateTime.now().millisecondsSinceEpoch}.csv'));await file.writeAsString(csv,flush:true);return file.path;
   }
@@ -810,7 +810,8 @@ class _ReportsPageState extends State<ReportsPage> {
         Text(range,style:const TextStyle(color:Colors.grey,fontSize:12))
       ]))),
       Card(child:Padding(padding:const EdgeInsets.all(16),child:loading?const Center(child:CircularProgressIndicator()):Column(children:[
-        metric('Net sales after refunds',money.format(data['sales']??0)),\n        metric('Refunds',money.format(data['refunds']??0)),
+        metric('Net sales after refunds',money.format(data['sales']??0)),
+        metric('Refunds',money.format(data['refunds']??0)),
         metric('Cash received',money.format(data['paid']??0)),
         metric('Outstanding debt',money.format(data['debt']??0)),
         metric('Cost of goods sold',money.format(data['cost']??0)),
