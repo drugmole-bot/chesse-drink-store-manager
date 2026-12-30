@@ -1,0 +1,70 @@
+name: Build CHESSE Drink Store Manager APK
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-apk.yml'
+      - 'CHESSE_Drink_Store_Manager_Source.zip'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Extract project
+        run: |
+          mkdir -p app
+          unzip -q CHESSE_Drink_Store_Manager_Source.zip -d app
+          test -f app/chesse_drink_store_manager/pubspec.yaml
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.38.5'
+          cache: true
+
+      - name: Install dependencies
+        working-directory: app/chesse_drink_store_manager
+        run: flutter pub get
+
+      - name: Static analysis
+        working-directory: app/chesse_drink_store_manager
+        run: flutter analyze
+
+      - name: Run widget tests
+        working-directory: app/chesse_drink_store_manager
+        run: flutter test
+
+      - name: Build Android ARM64 release APK
+        working-directory: app/chesse_drink_store_manager
+        run: flutter build apk --release --target-platform android-arm64
+
+      - name: Verify APK
+        working-directory: app/chesse_drink_store_manager
+        run: |
+          test -s build/app/outputs/flutter-apk/app-release.apk
+          sha256sum build/app/outputs/flutter-apk/app-release.apk
+          ls -lh build/app/outputs/flutter-apk/app-release.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CHESSE-Drink-Store-Manager-Preview-ARM64
+          path: app/chesse_drink_store_manager/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+          retention-days: 30
