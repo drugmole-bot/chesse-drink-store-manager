@@ -60,7 +60,7 @@ class StoreDb {
     final root = await getApplicationDocumentsDirectory();
     final dir = Directory(p.join(root.path, 'CHESSE Drink Store Manager'));
     await dir.create(recursive: true);
-    _db = await openDatabase(p.join(dir.path, 'chesse_drink_store.db'), version: 3, onCreate: (db, v) async {
+    _db = await openDatabase(p.join(dir.path, 'chesse_drink_store.db'), version: 4, onCreate: (db, v) async {
       await db.execute('''CREATE TABLE customers(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,phone TEXT,address TEXT,category TEXT,notes TEXT,created_at TEXT NOT NULL)''');
       await db.execute('''CREATE TABLE products(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,brand TEXT,category TEXT,unit TEXT NOT NULL DEFAULT 'crate',bottles_per_pack INTEGER NOT NULL DEFAULT 1,packs_per_crate INTEGER NOT NULL DEFAULT 1,stock_bottles INTEGER NOT NULL DEFAULT 0,cost_price REAL NOT NULL DEFAULT 0,sell_price REAL NOT NULL DEFAULT 0,crate_price REAL NOT NULL DEFAULT 0,low_stock INTEGER NOT NULL DEFAULT 0,archived INTEGER NOT NULL DEFAULT 0)''');
       await db.execute('''CREATE TABLE sales(id INTEGER PRIMARY KEY AUTOINCREMENT,ref TEXT UNIQUE NOT NULL,customer_id INTEGER,subtotal REAL NOT NULL DEFAULT 0,discount REAL NOT NULL DEFAULT 0,total REAL NOT NULL,paid REAL NOT NULL,balance REAL NOT NULL,status TEXT NOT NULL,created_at TEXT NOT NULL,notes TEXT)''');
@@ -81,6 +81,7 @@ class StoreDb {
       await db.execute('''CREATE TABLE damaged_stock(id INTEGER PRIMARY KEY AUTOINCREMENT,product_id INTEGER NOT NULL,qty_bottles INTEGER NOT NULL,reason TEXT NOT NULL,expiry_date TEXT,created_at TEXT NOT NULL,note TEXT)''');
       await db.execute('''CREATE TABLE refunds(id INTEGER PRIMARY KEY AUTOINCREMENT,sale_id INTEGER NOT NULL,amount REAL NOT NULL,reason TEXT NOT NULL,created_at TEXT NOT NULL,restocked INTEGER NOT NULL DEFAULT 0)''');
       await db.execute('''CREATE TABLE booking_payments(id INTEGER PRIMARY KEY AUTOINCREMENT,booking_id INTEGER NOT NULL,amount REAL NOT NULL,method TEXT NOT NULL,reference TEXT UNIQUE NOT NULL,created_at TEXT NOT NULL,note TEXT)''');
+      await db.execute('''CREATE TABLE purchase_payments(id INTEGER PRIMARY KEY AUTOINCREMENT,purchase_id INTEGER NOT NULL,amount REAL NOT NULL,method TEXT NOT NULL,reference TEXT UNIQUE NOT NULL,created_at TEXT NOT NULL,note TEXT)''');
       await db.insert('settings', {'key':'store_name','value':'My Drink Store'});
       await db.insert('settings', {'key':'currency','value':'NGN'});
     }, onUpgrade: (db, oldVersion, newVersion) async {
@@ -96,6 +97,10 @@ class StoreDb {
         await db.execute("UPDATE sales SET subtotal=total WHERE subtotal=0 AND discount=0");
       }
       if(oldVersion<3){await db.execute('ALTER TABLE damaged_stock ADD COLUMN expiry_date TEXT');}
+      if(oldVersion<4){
+        await db.execute('''CREATE TABLE IF NOT EXISTS purchase_payments(id INTEGER PRIMARY KEY AUTOINCREMENT,purchase_id INTEGER NOT NULL,amount REAL NOT NULL,method TEXT NOT NULL,reference TEXT UNIQUE NOT NULL,created_at TEXT NOT NULL,note TEXT)''');
+        await db.execute("INSERT INTO purchase_payments(purchase_id,amount,method,reference,created_at,note) SELECT id,paid,'Purchase','PP-MIG-'||id,created_at,note FROM purchases WHERE paid>0 AND id NOT IN (SELECT purchase_id FROM purchase_payments)");
+      }
     });
   }
   Database get db => _db!;
@@ -111,11 +116,23 @@ class StoreDb {
       final product=(await txn.query('products',where:'id=?',whereArgs:[productId],limit:1)).first;
       final total=qtyBottles*costPerBottle;final paid=paidAmount??total;if(paid<0||paid>total)throw Exception('Amount paid must be between zero and the purchase total.');final balance=total-paid;final ref='PUR-'+DateTime.now().microsecondsSinceEpoch.toString();
       final purchaseId=await txn.insert('purchases',{'supplier_id':supplierId,'ref':ref,'total':total,'paid':paid,'balance':balance,'status':balance<0.01?'paid':paid>0?'partial':'unpaid','created_at':stamp(),'note':note});
+      if(paid>0)await txn.insert('purchase_payments',{'purchase_id':purchaseId,'amount':paid,'method':'Initial purchase payment','reference':'PP-'+DateTime.now().microsecondsSinceEpoch.toString(),'created_at':stamp(),'note':note});
       await txn.insert('purchase_items',{'purchase_id':purchaseId,'product_id':productId,'qty_bottles':qtyBottles,'cost_per_bottle':costPerBottle,'line_total':total});
       final oldStock=product['stock_bottles'] as int;final oldCost=(product['cost_price'] as num).toDouble();final weightedCost=((oldStock*oldCost)+(qtyBottles*costPerBottle))/(oldStock+qtyBottles);await txn.update('products',{'stock_bottles':oldStock+qtyBottles,'cost_price':weightedCost},where:'id=?',whereArgs:[productId]);
       await txn.insert('stock_movements',{'product_id':productId,'qty_bottles':qtyBottles,'kind':'purchase','reference':ref,'created_at':stamp(),'note':note});
     });
     await log('Stock purchased','$qtyBottles bottles · ${money.format(qtyBottles*costPerBottle)}');
+  }
+  Future<void> addPurchasePayment(int purchaseId,double amount,String method) async {
+    if(amount<=0)throw Exception('Enter a positive supplier payment.');
+    await db.transaction((txn)async{
+      final purchase=(await txn.query('purchases',where:'id=?',whereArgs:[purchaseId],limit:1)).first;
+      final balance=(purchase['balance'] as num).toDouble();if(amount>balance)throw Exception('Payment exceeds supplier balance.');
+      final paid=(purchase['paid'] as num).toDouble()+amount;final next=balance-amount;
+      await txn.insert('purchase_payments',{'purchase_id':purchaseId,'amount':amount,'method':method,'reference':'PP-'+DateTime.now().microsecondsSinceEpoch.toString(),'created_at':stamp()});
+      await txn.update('purchases',{'paid':paid,'balance':next,'status':next<0.01?'paid':'partial'},where:'id=?',whereArgs:[purchaseId]);
+    });
+    await log('Supplier payment recorded','Purchase #$purchaseId · ${money.format(amount)}');
   }
   Future<void> recordDamagedStock(int productId,int qty,String reason,String note,{String? expiryDate}) async {
     if(qty<=0||reason.trim().isEmpty)throw Exception('Enter quantity and damage reason.');
@@ -367,7 +384,7 @@ class StoreDb {
     if(from!=null){clauses.add('substr(created_at,1,10)>=?');args.add(dayKey(from));}
     if(to!=null){clauses.add('substr(created_at,1,10)<=?');args.add(dayKey(to));}
     String filtered(String alias)=>clauses.isEmpty?'1=1':clauses.map((x)=>x.replaceAll('created_at','$alias.created_at')).join(' AND ');
-    return db.rawQuery("SELECT 'Sale payment' kind,'IN' direction,p.amount,p.method,p.created_at,p.reference FROM payments p WHERE ${filtered('p')} UNION ALL SELECT 'Booking deposit' kind,'IN' direction,bp.amount,bp.method,bp.created_at,bp.reference FROM booking_payments bp JOIN bookings b ON b.id=bp.booking_id WHERE ${filtered('bp')} AND b.status!='Collected' UNION ALL SELECT 'Expense' kind,'OUT' direction,e.amount,e.category method,e.created_at,'EXP-'||e.id reference FROM expenses e WHERE ${filtered('e')} UNION ALL SELECT 'Stock purchase' kind,'OUT' direction,pu.paid amount,pu.note method,pu.created_at,pu.ref reference FROM purchases pu WHERE ${filtered('pu')} UNION ALL SELECT 'Refund' kind,'OUT' direction,r.amount,r.reason method,r.created_at,'REF-'||r.id reference FROM refunds r WHERE ${filtered('r')} ORDER BY created_at DESC",[...args,...args,...args,...args,...args]);
+    return db.rawQuery("SELECT 'Sale payment' kind,'IN' direction,p.amount,p.method,p.created_at,p.reference FROM payments p WHERE ${filtered('p')} UNION ALL SELECT 'Booking deposit' kind,'IN' direction,bp.amount,bp.method,bp.created_at,bp.reference FROM booking_payments bp JOIN bookings b ON b.id=bp.booking_id WHERE ${filtered('bp')} AND b.status!='Collected' UNION ALL SELECT 'Expense' kind,'OUT' direction,e.amount,e.category method,e.created_at,'EXP-'||e.id reference FROM expenses e WHERE ${filtered('e')} UNION ALL SELECT 'Supplier payment' kind,'OUT' direction,pp.amount,pp.method,pp.created_at,pp.reference FROM purchase_payments pp WHERE ${filtered('pp')} UNION ALL SELECT 'Refund' kind,'OUT' direction,r.amount,r.reason method,r.created_at,'REF-'||r.id reference FROM refunds r WHERE ${filtered('r')} ORDER BY created_at DESC",[...args,...args,...args,...args,...args]);
   }
   Future<String> exportCashFlowCsv({DateTime? from,DateTime? to}) async {
     final data=await cashFlow(from:from,to:to);
@@ -504,7 +521,7 @@ class _InventoryPageState extends State<InventoryPage> {
   int productId=products.first['id'] as int;int? supplierId=suppliers.isEmpty?null:suppliers.first['id'] as int;
   final qty=TextEditingController(text:'1');final cost=TextEditingController(text:(products.first['cost_price'] as num).toString());final paid=TextEditingController(text:'0');final reason=TextEditingController();final expiry=TextEditingController();final note=TextEditingController();
   await showDialog(context:context,builder:(ctx)=>StatefulBuilder(builder:(ctx,setD)=>AlertDialog(title:Text(damaged?'Record damaged / expired stock':'Record stock purchase'),content:SizedBox(width:420,child:SingleChildScrollView(child:Column(mainAxisSize:MainAxisSize.min,children:[
-   DropdownButtonFormField<int>(value:productId,decoration:const InputDecoration(labelText:'Product'),items:products.map((x)=>DropdownMenuItem(value:x['id'] as int,child:Text(x['name'].toString()))).toList(),onChanged:(v){if(v!=null)setD(()=>{productId=v,cost.text=products.firstWhere((x)=>x['id']==v)['cost_price'].toString()});}),
+   DropdownButtonFormField<int>(value:productId,decoration:const InputDecoration(labelText:'Product'),items:products.map((x)=>DropdownMenuItem(value:x['id'] as int,child:Text(x['name'].toString()))).toList(),onChanged:(v){if(v!=null)setD(()(){productId=v;cost.text=products.firstWhere((x)=>x['id']==v)['cost_price'].toString();});}),
    if(!damaged&&suppliers.isNotEmpty)DropdownButtonFormField<int?>(value:supplierId,decoration:const InputDecoration(labelText:'Supplier'),items:[const DropdownMenuItem<int?>(value:null,child:Text('No supplier selected')),...suppliers.map((x)=>DropdownMenuItem<int?>(value:x['id'] as int,child:Text(x['name'].toString())))],onChanged:(v)=>setD(()=>supplierId=v)),
    TextField(controller:qty,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Quantity in bottles')),
    if(!damaged)TextField(controller:cost,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Cost per bottle')),
@@ -540,6 +557,10 @@ class _InventoryPageState extends State<InventoryPage> {
  }
  @override Widget build(BuildContext c)=>PageShell(title:'Inventory',action:PopupMenuButton<String>(onSelected:(v){if(v=='add')addProduct();if(v=='supplier')addSupplier();if(v=='purchase')stockDialog(damaged:false);if(v=='damage')stockDialog(damaged:true);},itemBuilder:(_)=>const [PopupMenuItem(value:'add',child:Text('Add product')),PopupMenuItem(value:'supplier',child:Text('Add supplier')),PopupMenuItem(value:'purchase',child:Text('Record stock purchase')),PopupMenuItem(value:'damage',child:Text('Record damaged / expired stock'))],child:const Icon(Icons.add_circle,size:32)),child:Column(children:[
   FutureBuilder<double>(future:StoreDb.instance.stockValuation(),builder:(ctx,s)=>Card(child:ListTile(leading:const Icon(Icons.account_balance_wallet),title:const Text('Inventory cost valuation'),trailing:Text(money.format(s.data??0),style:const TextStyle(fontWeight:FontWeight.bold))))),
+  FutureBuilder<List<Map<String,Object?>>>(future:StoreDb.instance.rows('suppliers'),builder:(ctx,s)=>Card(child:ExpansionTile(leading:const Icon(Icons.local_shipping),title:Text('Suppliers (${s.data?.length??0})'),children:(s.data??[]).map((x)=>ListTile(title:Text(x['name'].toString()),subtitle:Text('${x['phone']??''} · ${x['address']??''}'))).toList()))),
+  FutureBuilder<List<Map<String,Object?>>>(future:StoreDb.instance.db.rawQuery('SELECT p.*,s.name supplier_name FROM purchases p LEFT JOIN suppliers s ON s.id=p.supplier_id ORDER BY p.id DESC LIMIT 10'),builder:(ctx,s)=>Card(child:ExpansionTile(leading:const Icon(Icons.receipt_long),title:const Text('Purchase records'),subtitle:Text('${s.data?.length??0} recent records'),children:(s.data??[]).map((x)=>ListTile(title:Text('${x['ref']} · ${money.format(x['total'])}'),subtitle:Text('${x['supplier_name']??'No supplier'} · Paid ${money.format(x['paid'])} · Due ${money.format(x['balance'])}'),trailing:(x['balance'] as num)>0?IconButton(icon:const Icon(Icons.payments),tooltip:'Pay supplier balance',onPressed:()=>showForm(context,'Supplier payment',[const FormFieldSpec('amount','Amount',number:true),const FormFieldSpec('method','Method',initial:'Cash')],(v)async{await StoreDb.instance.addPurchasePayment(x['id'] as int,double.parse(v['amount']!),v['method']!);if(mounted)setState((){});})):null)).toList()))),
+  FutureBuilder<List<Map<String,Object?>>>(future:StoreDb.instance.db.rawQuery('SELECT d.*,p.name product FROM damaged_stock d JOIN products p ON p.id=d.product_id ORDER BY d.id DESC LIMIT 10'),builder:(ctx,s)=>Card(child:ExpansionTile(leading:const Icon(Icons.warning_amber),title:const Text('Damaged / expired stock log'),children:(s.data??[]).map((x)=>ListTile(title:Text('${x['product']} · ${x['qty_bottles']} bottles'),subtitle:Text('${x['reason']} · Expiry: ${x['expiry_date']??'Not recorded'} · ${x['created_at']}'))).toList()))),
+  FutureBuilder<List<Map<String,Object?>>>(future:StoreDb.instance.rows('products',where:'archived=0'),builder:(ctx,s){final low=(s.data??[]).where((x)=>(x['stock_bottles'] as int)<=(x['low_stock'] as int)).toList();return low.isEmpty?const SizedBox.shrink():Card(child:ExpansionTile(leading:const Icon(Icons.notifications_active,color:Colors.red),title:Text('Low-stock alerts (${low.length})'),children:low.map((x)=>ListTile(title:Text(x['name'].toString()),trailing:Text('${x['stock_bottles']} bottles'))).toList()));}),
   Expanded(child:DataList(future:StoreDb.instance.rows('products',where:'archived=0'),emptyText:'No products yet.',builder:(ctx,r){final low=(r['stock_bottles'] as int)<=(r['low_stock'] as int);return Card(child:ListTile(title:Text(r['name'].toString()),subtitle:Text('${r['stock_bottles']} bottles · Cost ${money.format(r['cost_price'])}'+(low?' · LOW STOCK':''),style:TextStyle(color:low?Colors.red:null)),trailing:PopupMenuButton<String>(onSelected:(v){if(v=='edit')editProduct(r);if(v=='receive')move(r,true);if(v=='adjust')move(r,false);},itemBuilder:(_)=>const [PopupMenuItem(value:'edit',child:Text('Edit product')),PopupMenuItem(value:'receive',child:Text('Receive stock')),PopupMenuItem(value:'adjust',child:Text('Adjust stock'))])));}))
  ]));
 }
@@ -650,8 +671,8 @@ class _BookingsPageState extends State<BookingsPage> {
   final qty=TextEditingController(text:'1'),price=TextEditingController(text:(products.first['crate_price'] as num).toString()),deposit=TextEditingController(text:'0'),date=TextEditingController(text:dayKey()),notes=TextEditingController();
   await showDialog(context:c,builder:(ctx)=>StatefulBuilder(builder:(ctx,setD)=>AlertDialog(title:const Text('New booking'),content:SizedBox(width:430,child:SingleChildScrollView(child:Column(mainAxisSize:MainAxisSize.min,children:[
    DropdownButtonFormField<int>(value:customerId,decoration:const InputDecoration(labelText:'Customer'),items:customers.map((x)=>DropdownMenuItem(value:x['id'] as int,child:Text(x['name'].toString()))).toList(),onChanged:(v){if(v!=null)setD(()=>customerId=v);}),
-   DropdownButtonFormField<int>(value:productId,decoration:const InputDecoration(labelText:'Product'),items:products.map((x)=>DropdownMenuItem(value:x['id'] as int,child:Text(x['name'].toString()))).toList(),onChanged:(v){if(v!=null)setD(()=>{productId=v,price.text=unit=='crate'?products.firstWhere((x)=>x['id']==v)['crate_price'].toString():products.firstWhere((x)=>x['id']==v)['sell_price'].toString()});}),
-   DropdownButtonFormField<String>(value:unit,decoration:const InputDecoration(labelText:'Unit'),items:const ['bottle','pack','crate'].map((x)=>DropdownMenuItem(value:x,child:Text(x))).toList(),onChanged:(v){if(v!=null)setD(()=>{unit=v,price.text=unit=='crate'?products.firstWhere((x)=>x['id']==productId)['crate_price'].toString():unit=='pack'?((products.firstWhere((x)=>x['id']==productId)['sell_price'] as num)*(products.firstWhere((x)=>x['id']==productId)['bottles_per_pack'] as num)).toString():products.firstWhere((x)=>x['id']==productId)['sell_price'].toString()});}),
+   DropdownButtonFormField<int>(value:productId,decoration:const InputDecoration(labelText:'Product'),items:products.map((x)=>DropdownMenuItem(value:x['id'] as int,child:Text(x['name'].toString()))).toList(),onChanged:(v){if(v!=null)setD(()(){productId=v;price.text=unit=='crate'?products.firstWhere((x)=>x['id']==v)['crate_price'].toString():products.firstWhere((x)=>x['id']==v)['sell_price'].toString();});}),
+   DropdownButtonFormField<String>(value:unit,decoration:const InputDecoration(labelText:'Unit'),items:const ['bottle','pack','crate'].map((x)=>DropdownMenuItem(value:x,child:Text(x))).toList(),onChanged:(v){if(v!=null)setD(()(){unit=v;price.text=unit=='crate'?products.firstWhere((x)=>x['id']==productId)['crate_price'].toString():unit=='pack'?((products.firstWhere((x)=>x['id']==productId)['sell_price'] as num)*(products.firstWhere((x)=>x['id']==productId)['bottles_per_pack'] as num)).toString():products.firstWhere((x)=>x['id']==productId)['sell_price'].toString();});}),
    TextField(controller:qty,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Quantity')),
    TextField(controller:price,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Unit price')),
    TextField(controller:date,decoration:const InputDecoration(labelText:'Required date (YYYY-MM-DD)')),
@@ -741,7 +762,7 @@ class _ReportsPageState extends State<ReportsPage> {
   Future<void> load() async {
     setState(()=>loading=true);
     final value=await StoreDb.instance.financialReport(from:from,to:to);
-    if(mounted)setState(()=>{data=value,loading=false});
+    if(mounted)setState(()(){data=value;loading=false;});
   }
   Future<void> chooseFrom() async {
     final value=await showDatePicker(context:context,initialDate:from??DateTime.now(),firstDate:DateTime(2020),lastDate:DateTime(2100));
@@ -766,10 +787,10 @@ class _ReportsPageState extends State<ReportsPage> {
         const Text('Reporting period',style:TextStyle(fontWeight:FontWeight.bold)),
         const SizedBox(height:8),
         Wrap(spacing:8,runSpacing:8,children:[
-          OutlinedButton(onPressed:(){final n=DateTime.now();setState(()=>{from=DateTime(n.year,n.month,n.day),to=n});load();},child:const Text('Today')),
-          OutlinedButton(onPressed:(){final n=DateTime.now();setState(()=>{from=n.subtract(const Duration(days:6)),to=n});load();},child:const Text('7 days')),
-          OutlinedButton(onPressed:(){final n=DateTime.now();setState(()=>{from=DateTime(n.year,n.month,1),to=n});load();},child:const Text('This month')),
-          OutlinedButton(onPressed:(){setState(()=>{from=null,to=null});load();},child:const Text('All time')),
+          OutlinedButton(onPressed:(){final n=DateTime.now();setState(()(){from=DateTime(n.year,n.month,n.day);to=n;});load();},child:const Text('Today')),
+          OutlinedButton(onPressed:(){final n=DateTime.now();setState(()(){from=n.subtract(const Duration(days:6));to=n;});load();},child:const Text('7 days')),
+          OutlinedButton(onPressed:(){final n=DateTime.now();setState(()(){from=DateTime(n.year,n.month,1);to=n;});load();},child:const Text('This month')),
+          OutlinedButton(onPressed:(){setState(()(){from=null;to=null;});load();},child:const Text('All time')),
         ]),
         Row(children:[Expanded(child:TextButton(onPressed:chooseFrom,child:Text('From: ${from==null?'Any date':dayKey(from)}'))),Expanded(child:TextButton(onPressed:chooseTo,child:Text('To: ${to==null?'Today':dayKey(to)}')))]),
         Text(range,style:const TextStyle(color:Colors.grey,fontSize:12))
