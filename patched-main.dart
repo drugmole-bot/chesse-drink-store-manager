@@ -607,31 +607,52 @@ class InventoryPage extends StatefulWidget {
 class _InventoryPageState extends State<InventoryPage> {
  Future<void> editProduct(Map<String,Object?> pdt) async {
   await showForm(context,'Edit product',[
-   FormFieldSpec('name','Product name',initial:pdt['name'].toString()),FormFieldSpec('brand','Brand',required:false,initial:(pdt['brand']??'').toString()),
-   FormFieldSpec('bottles_per_pack','Bottles per pack',number:true,initial:pdt['bottles_per_pack'].toString()),
-   FormFieldSpec('packs_per_crate','Packs per crate',number:true,initial:pdt['packs_per_crate'].toString()),
-   FormFieldSpec('cost_price','Cost per bottle',number:true,initial:pdt['cost_price'].toString()),
-   FormFieldSpec('sell_price','Selling price per bottle',number:true,initial:pdt['sell_price'].toString()),
-   FormFieldSpec('crate_price','Selling price per crate',number:true,initial:pdt['crate_price'].toString()),
-   FormFieldSpec('low_stock','Low-stock alert threshold (bottles)',number:true,initial:pdt['low_stock'].toString())
-  ],(v)async{await StoreDb.instance.db.update('products',{'name':v['name'],'brand':v['brand'],'bottles_per_pack':int.parse(v['bottles_per_pack']!),'packs_per_crate':int.parse(v['packs_per_crate']!),'cost_price':double.parse(v['cost_price']!),'sell_price':double.parse(v['sell_price']!),'crate_price':double.parse(v['crate_price']!),'low_stock':int.parse(v['low_stock']!)},where:'id=?',whereArgs:[pdt['id']]);if(mounted)setState((){});});
+   FormFieldSpec('name','Product name',initial:pdt['name'].toString()),
+   FormFieldSpec('brand','Brand (optional)',required:false,initial:(pdt['brand']??'').toString()),
+   FormFieldSpec('product_type','Category: bottled / canned / wine_spirits',initial:(pdt['product_type']??'bottled').toString()),
+   FormFieldSpec('units_per_crate','Units per crate (bottled only)',number:true,initial:(pdt['units_per_crate']??24).toString()),
+   FormFieldSpec('cost_price','Cost per individual bottle / can / unit',number:true,initial:pdt['cost_price'].toString()),
+   FormFieldSpec('sell_price','Selling price per individual bottle / can / unit',number:true,initial:pdt['sell_price'].toString()),
+   FormFieldSpec('crate_price','Selling price per crate (bottled only)',number:true,initial:pdt['crate_price'].toString()),
+   FormFieldSpec('low_stock','Low-stock threshold (individual units)',number:true,initial:pdt['low_stock'].toString())
+  ],(v)async{
+   final type=v['product_type']!.trim().toLowerCase();
+   if(!['bottled','canned','wine_spirits'].contains(type))throw Exception('Category must be bottled, canned, or wine_spirits.');
+   final units=int.parse(v['units_per_crate']!);if(type=='bottled'&&units<=0)throw Exception('Units per crate must be greater than zero.');
+   await StoreDb.instance.db.update('products',{'name':v['name'],'brand':v['brand'],'product_type':type,'category':type=='bottled'?'Bottled drinks':type=='canned'?'Canned drinks':'Wine and spirits','stock_unit':type=='canned'?'can':'bottle','packaging_type':type=='bottled'?'crate':type=='canned'?'can':'bottle','units_per_crate':type=='bottled'?units:1,'bottles_per_pack':1,'packs_per_crate':type=='bottled'?units:1,'cost_price':double.parse(v['cost_price']!),'sell_price':double.parse(v['sell_price']!),'crate_price':double.parse(v['crate_price']!),'low_stock':int.parse(v['low_stock']!)},where:'id=?',whereArgs:[pdt['id']]);
+   if(mounted)setState((){});
+  });
  }
  Future<void> addSupplier() async {await showForm(context,'Add supplier',[const FormFieldSpec('name','Supplier name'),const FormFieldSpec('phone','Phone',required:false),const FormFieldSpec('address','Address',required:false),const FormFieldSpec('notes','Notes',required:false)],(v)async{await StoreDb.instance.addSupplier(v);});}
  Future<void> stockDialog({required bool damaged}) async {
-  final products=await StoreDb.instance.rows('products',where:'archived=0');final suppliers=damaged?<Map<String,Object?>>[]:await StoreDb.instance.rows('suppliers');
+  final products=await StoreDb.instance.rows('products',where:'archived=0');
+  final suppliers=damaged?<Map<String,Object?>>[]:await StoreDb.instance.rows('suppliers');
   if(!mounted||products.isEmpty)return;
   int productId=products.first['id'] as int;int? supplierId=suppliers.isEmpty?null:suppliers.first['id'] as int;
-  final qty=TextEditingController(text:'1');final cost=TextEditingController(text:(products.first['cost_price'] as num).toString());final paid=TextEditingController(text:'0');final reason=TextEditingController();final expiry=TextEditingController();final note=TextEditingController();
-  await showDialog(context:context,builder:(ctx)=>StatefulBuilder(builder:(ctx,setD)=>AlertDialog(title:Text(damaged?'Record damaged / expired stock':'Record stock purchase'),content:SizedBox(width:420,child:SingleChildScrollView(child:Column(mainAxisSize:MainAxisSize.min,children:[
-   DropdownButtonFormField<int>(value:productId,decoration:const InputDecoration(labelText:'Product'),items:products.map((x)=>DropdownMenuItem(value:x['id'] as int,child:Text(x['name'].toString()))).toList(),onChanged:(v){if(v!=null)setD((){productId=v;cost.text=products.firstWhere((x)=>x['id']==v)['cost_price'].toString();});}),
-   if(!damaged&&suppliers.isNotEmpty)DropdownButtonFormField<int?>(value:supplierId,decoration:const InputDecoration(labelText:'Supplier'),items:[const DropdownMenuItem<int?>(value:null,child:Text('No supplier selected')),...suppliers.map((x)=>DropdownMenuItem<int?>(value:x['id'] as int,child:Text(x['name'].toString())))],onChanged:(v)=>setD(()=>supplierId=v)),
-   TextField(controller:qty,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Quantity in bottles')),
-   if(!damaged)TextField(controller:cost,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Cost per bottle')),
-   if(!damaged)TextField(controller:paid,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Amount paid to supplier (optional; 0 if unpaid)')),
-   if(damaged)TextField(controller:reason,decoration:const InputDecoration(labelText:'Damage / expiry reason')),
-   if(damaged)TextField(controller:expiry,decoration:const InputDecoration(labelText:'Expiry date (YYYY-MM-DD, optional)')),
-   TextField(controller:note,decoration:const InputDecoration(labelText:'Notes (optional)'))
-  ]))),actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('Cancel')),FilledButton(onPressed:()async{try{final q=int.parse(qty.text);if(damaged){await StoreDb.instance.recordDamagedStock(productId,q,reason.text,note.text,expiryDate:expiry.text.trim().isEmpty?null:expiry.text.trim());}else{await StoreDb.instance.recordPurchase(productId:productId,qtyBottles:q,costPerBottle:double.parse(cost.text),paidAmount:double.tryParse(paid.text)??0,supplierId:supplierId,note:note.text);}if(ctx.mounted)Navigator.pop(ctx);if(mounted)setState((){});}catch(e){if(ctx.mounted)ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content:Text(e.toString())));}},child:const Text('Save'))])));
+  final qty=TextEditingController(text:'1'),cost=TextEditingController(text:(products.first['cost_price'] as num).toString()),paid=TextEditingController(text:'0'),reason=TextEditingController(),expiry=TextEditingController(),note=TextEditingController();
+  await showDialog(context:context,builder:(ctx)=>StatefulBuilder(builder:(ctx,setD){
+   final selected=products.firstWhere((x)=>x['id']==productId);
+   final isBottled=selected['product_type']=='bottled';
+   final unitLabel=isBottled?'crates':'individual units';
+   final factor=isBottled?(selected['units_per_crate'] as num).toInt():1;
+   return AlertDialog(title:Text(damaged?'Record damaged / expired stock':'Restock existing product'),content:SizedBox(width:420,child:SingleChildScrollView(child:Column(mainAxisSize:MainAxisSize.min,children:[
+    DropdownButtonFormField<int>(value:productId,decoration:const InputDecoration(labelText:'Existing product'),items:products.map((x)=>DropdownMenuItem(value:x['id'] as int,child:Text(x['name'].toString()))).toList(),onChanged:(v){if(v!=null)setD((){productId=v;cost.text=products.firstWhere((x)=>x['id']==v)['cost_price'].toString();});}),
+    if(!damaged&&suppliers.isNotEmpty)DropdownButtonFormField<int?>(value:supplierId,decoration:const InputDecoration(labelText:'Supplier'),items:[const DropdownMenuItem<int?>(value:null,child:Text('No supplier selected')),...suppliers.map((x)=>DropdownMenuItem<int?>(value:x['id'] as int,child:Text(x['name'].toString())))],onChanged:(v)=>setD(()=>supplierId=v)),
+    TextField(controller:qty,keyboardType:const TextInputType.numberWithOptions(decimal:true),decoration:InputDecoration(labelText:damaged?'Damaged quantity in individual units':'Quantity purchased in $unitLabel')),
+    if(isBottled)Padding(padding:const EdgeInsets.only(top:4),child:Text('1 crate = $factor bottles',style:const TextStyle(color:Colors.grey))),
+    if(!damaged)TextField(controller:cost,keyboardType:const TextInputType.numberWithOptions(decimal:true),decoration:const InputDecoration(labelText:'Purchase cost per individual bottle / can / unit')),
+    if(!damaged)TextField(controller:paid,keyboardType:const TextInputType.numberWithOptions(decimal:true),decoration:const InputDecoration(labelText:'Amount paid to supplier (0 if unpaid)')),
+    if(damaged)TextField(controller:reason,decoration:const InputDecoration(labelText:'Damage / expiry reason')),
+    if(damaged)TextField(controller:expiry,decoration:const InputDecoration(labelText:'Expiry date (YYYY-MM-DD, optional)')),
+    TextField(controller:note,decoration:const InputDecoration(labelText:'Notes (optional)'))
+   ]))),actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('Cancel')),FilledButton(onPressed:()async{try{
+    final entered=double.parse(qty.text);if(entered<=0)throw Exception('Quantity must be greater than zero.');
+    final individualQty=(entered*factor).round();
+    if(damaged){await StoreDb.instance.recordDamagedStock(productId,individualQty,reason.text,note.text,expiryDate:expiry.text.trim().isEmpty?null:expiry.text.trim());}
+    else{await StoreDb.instance.recordPurchase(productId:productId,qtyBottles:individualQty,costPerBottle:double.parse(cost.text),paidAmount:double.parse(paid.text),supplierId:supplierId,note:'Quantity entered: '+entered.toString()+' '+unitLabel+'. '+note.text);}
+    if(ctx.mounted)Navigator.pop(ctx);if(mounted)setState((){});
+   }catch(e){if(ctx.mounted)ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content:Text(e.toString())));}},child:const Text('Save'))]);
+  }));
   qty.dispose();cost.dispose();paid.dispose();reason.dispose();expiry.dispose();note.dispose();
  }
  Future<void> move(Map<String,Object?> product,bool receive) async {
@@ -649,13 +670,25 @@ class _InventoryPageState extends State<InventoryPage> {
  }
  Future<void> addProduct() async {
   await showForm(context,'Add product',[
-   const FormFieldSpec('name','Product name'),const FormFieldSpec('brand','Brand',required:false),
-   const FormFieldSpec('stock_bottles','Opening stock in bottles',number:true),
-   const FormFieldSpec('bottles_per_pack','Bottles per pack',number:true,initial:'6'),
-   const FormFieldSpec('packs_per_crate','Packs per crate',number:true,initial:'4'),
-   const FormFieldSpec('cost_price','Cost per bottle',number:true),const FormFieldSpec('sell_price','Selling price per bottle',number:true),
-   const FormFieldSpec('crate_price','Selling price per crate',number:true),const FormFieldSpec('low_stock','Low-stock alert threshold',number:true,initial:'12')
-  ],(v)async{final stock=int.parse(v['stock_bottles']!);final id=await StoreDb.instance.addProduct({'name':v['name'],'brand':v['brand'],'unit':'crate','stock_bottles':stock,'bottles_per_pack':int.parse(v['bottles_per_pack']!),'packs_per_crate':int.parse(v['packs_per_crate']!),'cost_price':double.parse(v['cost_price']!),'sell_price':double.parse(v['sell_price']!),'crate_price':double.parse(v['crate_price']!),'low_stock':int.parse(v['low_stock']!),'archived':0});if(stock>0)await StoreDb.instance.db.insert('stock_movements',{'product_id':id,'qty_bottles':stock,'kind':'opening','created_at':stamp()});if(mounted)setState((){});});
+   const FormFieldSpec('name','Product name'),
+   const FormFieldSpec('brand','Brand (optional)',required:false),
+   const FormFieldSpec('product_type','Category: bottled / canned / wine_spirits',initial:'bottled'),
+   const FormFieldSpec('opening_qty','Opening quantity (crates for bottled; units otherwise)',number:true,initial:'0'),
+   const FormFieldSpec('units_per_crate','Bottles per crate (bottled only)',number:true,initial:'24'),
+   const FormFieldSpec('cost_price','Cost per individual bottle / can / unit',number:true,initial:'0'),
+   const FormFieldSpec('sell_price','Selling price per individual bottle / can / unit',number:true,initial:'0'),
+   const FormFieldSpec('crate_price','Selling price per crate (bottled only)',number:true,initial:'0'),
+   const FormFieldSpec('low_stock','Low-stock threshold (individual units)',number:true,initial:'12')
+  ],(v)async{
+   final type=v['product_type']!.trim().toLowerCase();
+   if(!['bottled','canned','wine_spirits'].contains(type))throw Exception('Category must be bottled, canned, or wine_spirits.');
+   final entered=double.parse(v['opening_qty']!);final perCrate=int.parse(v['units_per_crate']!);
+   if(entered<0||(type=='bottled'&&perCrate<=0))throw Exception('Check opening quantity and units per crate.');
+   final stock=(entered*(type=='bottled'?perCrate:1)).round();
+   final id=await StoreDb.instance.addProduct({'name':v['name'],'brand':v['brand'],'category':type=='bottled'?'Bottled drinks':type=='canned'?'Canned drinks':'Wine and spirits','product_type':type,'stock_unit':type=='canned'?'can':'bottle','packaging_type':type=='bottled'?'crate':type=='canned'?'can':'bottle','units_per_crate':type=='bottled'?perCrate:1,'unit':type=='bottled'?'crate':type=='canned'?'can':'bottle','stock_bottles':stock,'bottles_per_pack':1,'packs_per_crate':type=='bottled'?perCrate:1,'cost_price':double.parse(v['cost_price']!),'sell_price':double.parse(v['sell_price']!),'crate_price':double.parse(v['crate_price']!),'low_stock':int.parse(v['low_stock']!),'archived':0});
+   if(stock>0)await StoreDb.instance.db.insert('stock_movements',{'product_id':id,'qty_bottles':stock,'kind':'opening','created_at':stamp(),'note':'Opening stock: '+entered.toString()});
+   if(mounted)setState((){});
+  });
  }
  @override Widget build(BuildContext c)=>PageShell(title:'Inventory',action:PopupMenuButton<String>(onSelected:(v){if(v=='add')addProduct();if(v=='supplier')addSupplier();if(v=='purchase')stockDialog(damaged:false);if(v=='damage')stockDialog(damaged:true);},itemBuilder:(_)=>const [PopupMenuItem(value:'add',child:Text('Add product')),PopupMenuItem(value:'supplier',child:Text('Add supplier')),PopupMenuItem(value:'purchase',child:Text('Record stock purchase')),PopupMenuItem(value:'damage',child:Text('Record damaged / expired stock'))],child:const Icon(Icons.add_circle,size:32)),child:Column(children:[
   FutureBuilder<double>(future:StoreDb.instance.stockValuation(),builder:(ctx,s)=>Card(child:ListTile(leading:const Icon(Icons.account_balance_wallet),title:const Text('Inventory cost valuation'),trailing:Text(money.format(s.data??0),style:const TextStyle(fontWeight:FontWeight.bold))))),
