@@ -8,6 +8,7 @@ on:
     paths:
       - 'patched-main.dart'
       - 'CHESSE_Drink_Store_Manager_Source.zip'
+      - 'drink_crate_icon.svg'
       - '.github/workflows/build-apk.yml'
 
 permissions:
@@ -46,6 +47,22 @@ jobs:
         working-directory: app/chesse_drink_store_manager
         run: |
           flutter create --platforms=android --org com.chesse.drinkstore .
+          # Resolve the image/archive API mismatch seen in the first release build.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("pubspec.yaml")
+          s = p.read_text()
+          if "dependency_overrides:" not in s:
+              s += "\ndependency_overrides:\n  archive: ^4.4.0\n"
+          p.write_text(s)
+          PY
+          # Apply the CHESSE drinks-crate launcher icon to all Android densities.
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq librsvg2-bin
+          for spec in "mipmap-mdpi:48" "mipmap-hdpi:72" "mipmap-xhdpi:96" "mipmap-xxhdpi:144" "mipmap-xxxhdpi:192"; do
+            dir="${spec%%:*}"; size="${spec##*:}"
+            rsvg-convert -w "$size" -h "$size" drink_crate_icon.svg > "android/app/src/main/res/$dir/ic_launcher.png"
+          done
           python3 - <<'PY'
           from pathlib import Path
           p = Path("android/gradle.properties")
