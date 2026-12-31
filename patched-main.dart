@@ -61,7 +61,7 @@ class StoreDb {
     final root = await getApplicationDocumentsDirectory();
     final dir = Directory(p.join(root.path, 'CHESSE Drink Store Manager'));
     await dir.create(recursive: true);
-    _db = await openDatabase(p.join(dir.path, 'chesse_drink_store.db'), version: 4, onCreate: (db, v) async {
+    _db = await openDatabase(p.join(dir.path, 'chesse_drink_store.db'), version: 5, onCreate: (db, v) async {
       await db.execute('''CREATE TABLE customers(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,phone TEXT,address TEXT,category TEXT,notes TEXT,created_at TEXT NOT NULL)''');
       await db.execute('''CREATE TABLE products(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,brand TEXT,category TEXT,unit TEXT NOT NULL DEFAULT 'crate',bottles_per_pack INTEGER NOT NULL DEFAULT 1,packs_per_crate INTEGER NOT NULL DEFAULT 1,stock_bottles INTEGER NOT NULL DEFAULT 0,cost_price REAL NOT NULL DEFAULT 0,sell_price REAL NOT NULL DEFAULT 0,crate_price REAL NOT NULL DEFAULT 0,low_stock INTEGER NOT NULL DEFAULT 0,archived INTEGER NOT NULL DEFAULT 0)''');
       await db.execute('''CREATE TABLE sales(id INTEGER PRIMARY KEY AUTOINCREMENT,ref TEXT UNIQUE NOT NULL,customer_id INTEGER,subtotal REAL NOT NULL DEFAULT 0,discount REAL NOT NULL DEFAULT 0,total REAL NOT NULL,paid REAL NOT NULL,balance REAL NOT NULL,status TEXT NOT NULL,created_at TEXT NOT NULL,notes TEXT)''');
@@ -82,6 +82,7 @@ class StoreDb {
       await db.execute('''CREATE TABLE damaged_stock(id INTEGER PRIMARY KEY AUTOINCREMENT,product_id INTEGER NOT NULL,qty_bottles INTEGER NOT NULL,reason TEXT NOT NULL,expiry_date TEXT,created_at TEXT NOT NULL,note TEXT)''');
       await db.execute('''CREATE TABLE refunds(id INTEGER PRIMARY KEY AUTOINCREMENT,sale_id INTEGER NOT NULL,amount REAL NOT NULL,reason TEXT NOT NULL,created_at TEXT NOT NULL,restocked INTEGER NOT NULL DEFAULT 0)''');
       await db.execute('''CREATE TABLE booking_payments(id INTEGER PRIMARY KEY AUTOINCREMENT,booking_id INTEGER NOT NULL,amount REAL NOT NULL,method TEXT NOT NULL,reference TEXT UNIQUE NOT NULL,created_at TEXT NOT NULL,note TEXT)''');
+      await db.execute('''CREATE TABLE booking_refunds(id INTEGER PRIMARY KEY AUTOINCREMENT,booking_id INTEGER NOT NULL,amount REAL NOT NULL,reason TEXT NOT NULL,created_at TEXT NOT NULL,reference TEXT UNIQUE NOT NULL)''');
       await db.execute('''CREATE TABLE purchase_payments(id INTEGER PRIMARY KEY AUTOINCREMENT,purchase_id INTEGER NOT NULL,amount REAL NOT NULL,method TEXT NOT NULL,reference TEXT UNIQUE NOT NULL,created_at TEXT NOT NULL,note TEXT)''');
       await db.insert('settings', {'key':'store_name','value':'My Drink Store'});
       await db.insert('settings', {'key':'currency','value':'NGN'});
@@ -102,13 +103,14 @@ class StoreDb {
         await db.execute('''CREATE TABLE IF NOT EXISTS purchase_payments(id INTEGER PRIMARY KEY AUTOINCREMENT,purchase_id INTEGER NOT NULL,amount REAL NOT NULL,method TEXT NOT NULL,reference TEXT UNIQUE NOT NULL,created_at TEXT NOT NULL,note TEXT)''');
         await db.execute("INSERT INTO purchase_payments(purchase_id,amount,method,reference,created_at,note) SELECT id,paid,'Purchase','PP-MIG-'||id,created_at,note FROM purchases WHERE paid>0 AND id NOT IN (SELECT purchase_id FROM purchase_payments)");
       }
+      if(oldVersion<5){await db.execute('''CREATE TABLE IF NOT EXISTS booking_refunds(id INTEGER PRIMARY KEY AUTOINCREMENT,booking_id INTEGER NOT NULL,amount REAL NOT NULL,reason TEXT NOT NULL,created_at TEXT NOT NULL,reference TEXT UNIQUE NOT NULL)''');}
     });
   }
   Database get db => _db!;
   Future<List<Map<String,Object?>>> rows(String table,{String? where,List<Object?>? args,String order='id DESC'}) => db.query(table,where:where,whereArgs:args,orderBy:order);
   Future<int> addCustomer(Map<String,Object?> v) async { final id=await db.insert('customers',{...v,'created_at':stamp()}); await log('Customer created',v['name'].toString()); return id; }
   Future<void> updateCustomer(int id,Map<String,Object?> v) async {await db.update('customers',v,where:'id=?',whereArgs:[id]);await log('Customer updated',v['name']?.toString()??'#$id');}
-  Future<List<Map<String,Object?>>> paymentHistory(int customerId) async => db.rawQuery("SELECT p.id,p.amount,p.method,p.reference,p.created_at,p.note,s.ref sale_ref,'Sale payment' source FROM payments p LEFT JOIN sales s ON s.id=p.sale_id WHERE p.customer_id=? UNION ALL SELECT bp.id,bp.amount,bp.method,bp.reference,bp.created_at,bp.note,b.ref sale_ref,'Booking deposit' source FROM booking_payments bp JOIN bookings b ON b.id=bp.booking_id WHERE b.customer_id=? AND b.status NOT IN ('Fulfilled','Collected') UNION ALL SELECT r.id,-r.amount,'Refund','REF-'||r.id,r.created_at,r.reason,s.ref sale_ref,'Refund' source FROM refunds r JOIN sales s ON s.id=r.sale_id WHERE s.customer_id=? ORDER BY created_at DESC",[customerId,customerId,customerId]);
+  Future<List<Map<String,Object?>>> paymentHistory(int customerId) async => db.rawQuery("SELECT p.id,p.amount,p.method,p.reference,p.created_at,p.note,s.ref sale_ref,'Sale payment' source FROM payments p LEFT JOIN sales s ON s.id=p.sale_id WHERE p.customer_id=? UNION ALL SELECT bp.id,bp.amount,bp.method,bp.reference,bp.created_at,bp.note,b.ref sale_ref,'Booking deposit' source FROM booking_payments bp JOIN bookings b ON b.id=bp.booking_id WHERE b.customer_id=? AND b.status NOT IN ('Fulfilled','Collected') UNION ALL SELECT r.id,-r.amount,'Refund','REF-'||r.id,r.created_at,r.reason,s.ref sale_ref,'Refund' source FROM refunds r JOIN sales s ON s.id=r.sale_id WHERE s.customer_id=? UNION ALL SELECT br.id,-br.amount,'Refund','BREF-'||br.id,br.created_at,br.reason,b.ref sale_ref,'Booking refund' source FROM booking_refunds br JOIN bookings b ON b.id=br.booking_id WHERE b.customer_id=? ORDER BY created_at DESC",[customerId,customerId,customerId,customerId]);
   Future<double> stockValuation() async {final r=await db.rawQuery('SELECT COALESCE(SUM(stock_bottles*cost_price),0) value FROM products WHERE archived=0');return (r.first['value'] as num).toDouble();}
   Future<int> addSupplier(Map<String,Object?> v) async => db.insert('suppliers',{...v,'created_at':stamp()});
   Future<void> recordPurchase({required int productId,required int qtyBottles,required double costPerBottle,int? supplierId,double? paidAmount,String? note}) async {
@@ -272,7 +274,7 @@ class StoreDb {
     await file.writeAsBytes(await doc.save(),flush:true);
     return file.path;
   }
-  Future<List<Map<String,Object?>>> customerStatement(int customerId) async => db.rawQuery("SELECT s.id,s.ref,s.total,s.paid,s.balance,s.status,s.created_at,'Sale' kind FROM sales s WHERE s.customer_id=? UNION ALL SELECT b.id,b.ref,b.total,b.deposit paid,b.total-b.deposit balance,b.status,b.created_at,'Booking' kind FROM bookings b WHERE b.customer_id=? AND b.status NOT IN ('Fulfilled','Collected') ORDER BY created_at DESC",[customerId,customerId]);
+  Future<List<Map<String,Object?>>> customerStatement(int customerId) async => db.rawQuery("SELECT s.id,s.ref,s.total,s.paid,s.balance,s.status,s.created_at,'Sale' kind FROM sales s WHERE s.customer_id=? UNION ALL SELECT b.id,b.ref,b.total,(b.deposit-COALESCE((SELECT SUM(br.amount) FROM booking_refunds br WHERE br.booking_id=b.id),0)) paid,(b.total-b.deposit+COALESCE((SELECT SUM(br.amount) FROM booking_refunds br WHERE br.booking_id=b.id),0)) balance,b.status,b.created_at,'Booking' kind FROM bookings b WHERE b.customer_id=? AND b.status NOT IN ('Fulfilled','Collected') ORDER BY created_at DESC",[customerId,customerId]);
   Future<void> fulfillBooking(int bookingId) async {
     await db.transaction((txn) async {
       final booking=(await txn.query('bookings',where:'id=?',whereArgs:[bookingId],limit:1)).first;
@@ -295,6 +297,22 @@ class StoreDb {
       if(deposit>0)await txn.insert('payments',{'sale_id':saleId,'customer_id':booking['customer_id'],'amount':deposit,'method':'Deposit','reference':'DEP-'+DateTime.now().microsecondsSinceEpoch.toString(),'created_at':stamp(),'note':'Booking deposit'});
       await txn.update('bookings',{'status':'Fulfilled'},where:'id=?',whereArgs:[bookingId]);
       await txn.insert('activity',{'action':'Booking fulfilled','details':ref,'created_at':stamp()});
+    });
+  }
+  Future<void> cancelBooking(int bookingId,double refundAmount,String reason) async {
+    if(refundAmount<0) throw Exception('Refund cannot be negative.');
+    await db.transaction((txn)async{
+      final rows=await txn.query('bookings',where:'id=?',whereArgs:[bookingId],limit:1);
+      if(rows.isEmpty)throw Exception('Booking not found.');
+      final b=rows.first;
+      if(!['Pending','Confirmed','Ready'].contains(b['status']))throw Exception('Only unfulfilled bookings can be cancelled.');
+      final deposit=(b['deposit'] as num).toDouble();
+      final alreadyRows=await txn.rawQuery('SELECT COALESCE(SUM(amount),0) amount FROM booking_refunds WHERE booking_id=?',[bookingId]);
+      final already=(alreadyRows.first['amount'] as num).toDouble();
+      if(refundAmount>deposit-already+0.005)throw Exception('Refund exceeds the unrefunded deposit.');
+      if(refundAmount>0)await txn.insert('booking_refunds',{'booking_id':bookingId,'amount':refundAmount,'reason':reason.trim().isEmpty?'Booking cancellation':reason.trim(),'created_at':stamp(),'reference':'BREF-${DateTime.now().microsecondsSinceEpoch}'});
+      await txn.update('bookings',{'status':'Cancelled'},where:'id=?',whereArgs:[bookingId]);
+      await txn.insert('activity',{'action':'Booking cancelled','details':'${b['ref']} · Refund ${money.format(refundAmount)} · Deposit retained ${money.format(deposit-already-refundAmount)}','created_at':stamp()});
     });
   }
   Future<void> changeBookingStatus(int bookingId,String nextStatus) async {
@@ -443,7 +461,7 @@ class StoreDb {
     if(from!=null){clauses.add('substr(created_at,1,10)>=?');args.add(dayKey(from));}
     if(to!=null){clauses.add('substr(created_at,1,10)<=?');args.add(dayKey(to));}
     String filtered(String alias)=>clauses.isEmpty?'1=1':clauses.map((x)=>x.replaceAll('created_at','$alias.created_at')).join(' AND ');
-    return db.rawQuery("SELECT 'Sale payment' kind,'IN' direction,p.amount,p.method,p.created_at,p.reference FROM payments p WHERE ${filtered('p')} UNION ALL SELECT 'Booking deposit' kind,'IN' direction,bp.amount,bp.method,bp.created_at,bp.reference FROM booking_payments bp JOIN bookings b ON b.id=bp.booking_id WHERE ${filtered('bp')} AND b.status NOT IN ('Fulfilled','Collected') UNION ALL SELECT 'Expense' kind,'OUT' direction,e.amount,e.category method,e.created_at,'EXP-'||e.id reference FROM expenses e WHERE ${filtered('e')} UNION ALL SELECT 'Supplier payment' kind,'OUT' direction,pp.amount,pp.method,pp.created_at,pp.reference FROM purchase_payments pp WHERE ${filtered('pp')} UNION ALL SELECT 'Refund' kind,'OUT' direction,r.amount,r.reason method,r.created_at,'REF-'||r.id reference FROM refunds r WHERE ${filtered('r')} ORDER BY created_at DESC",[...args,...args,...args,...args,...args]);
+    return db.rawQuery("SELECT 'Sale payment' kind,'IN' direction,p.amount,p.method,p.created_at,p.reference FROM payments p WHERE ${filtered('p')} UNION ALL SELECT 'Booking deposit' kind,'IN' direction,bp.amount,bp.method,bp.created_at,bp.reference FROM booking_payments bp JOIN bookings b ON b.id=bp.booking_id WHERE ${filtered('bp')} AND b.status NOT IN ('Fulfilled','Collected') UNION ALL SELECT 'Expense' kind,'OUT' direction,e.amount,e.category method,e.created_at,'EXP-'||e.id reference FROM expenses e WHERE ${filtered('e')} UNION ALL SELECT 'Supplier payment' kind,'OUT' direction,pp.amount,pp.method,pp.created_at,pp.reference FROM purchase_payments pp WHERE ${filtered('pp')} UNION ALL SELECT 'Refund' kind,'OUT' direction,r.amount,r.reason method,r.created_at,'REF-'||r.id reference FROM refunds r WHERE ${filtered('r')} UNION ALL SELECT 'Booking refund' kind,'OUT' direction,br.amount,br.reason method,br.created_at,br.reference FROM booking_refunds br WHERE ${filtered('br')} ORDER BY created_at DESC",[...args,...args,...args,...args,...args,...args]);
   }
   Future<String> exportCashFlowCsv({DateTime? from,DateTime? to}) async {
     final data=await cashFlow(from:from,to:to);
