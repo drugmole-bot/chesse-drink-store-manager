@@ -48,7 +48,10 @@ jobs:
         run: |
           flutter create --platforms=android --org com.chesse.drinkstore .
           # Resolve the image/archive API mismatch seen in the first release build.
-          printf 'dependency_overrides:\\n  archive: ^4.4.0\\n' > pubspec_overrides.yaml
+          cat > pubspec_overrides.yaml <<'EOF'
+          dependency_overrides:
+            archive: ^4.4.0
+          EOF
           # Apply the CHESSE drinks-crate launcher icon to all Android densities.
           cp ../../drink_crate_icon.svg ./drink_crate_icon.svg
           sudo apt-get update -qq
