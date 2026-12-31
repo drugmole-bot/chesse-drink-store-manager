@@ -188,7 +188,7 @@ class StoreDb {
       final items=await txn.query('sale_items',where:'sale_id=?',whereArgs:[saleId]);
       for(final item in items){
         final product=(await txn.query('products',where:'id=?',whereArgs:[item['product_id']])).first;
-        final factor=item['unit']=='crate'?(product['bottles_per_pack'] as int)*(product['packs_per_crate'] as int):item['unit']=='pack'?(product['bottles_per_pack'] as int):1;
+        final factor=item['unit']=='crate'?(product['units_per_crate'] as num).toInt():item['unit']=='pack'?(product['units_per_pack'] as num).toInt():1;
         final bottles=((item['qty'] as num)*factor).round();
         await txn.update('products',{'stock_bottles':(product['stock_bottles'] as int)+bottles},where:'id=?',whereArgs:[item['product_id']]);
         await txn.insert('stock_movements',{'product_id':item['product_id'],'qty_bottles':bottles,'kind':'sale_reversal','reference':sale['ref'],'created_at':stamp(),'note':reason});
@@ -237,7 +237,9 @@ class StoreDb {
       final saleId=await txn.insert('sales',{'ref':ref,'customer_id':customerId,'subtotal':subtotal,'discount':discount,'total':total,'paid':paid,'balance':total-paid,'status':total-paid<0.01?'paid':'completed','created_at':stamp()});
       for(final l in lines){
         final pr=(await txn.query('products',where:'id=?',whereArgs:[l.productId],limit:1)).first;
-        final factor=l.unit=='crate'?(pr['bottles_per_pack'] as int)*(pr['packs_per_crate'] as int):l.unit=='pack'?(pr['bottles_per_pack'] as int):1;
+        final factor=l.unit=='crate'?(pr['units_per_crate'] as num).toInt():l.unit=='pack'?(pr['units_per_pack'] as num).toInt():1;
+        final type=pr['product_type'].toString();
+        if((l.unit=='crate'&&type!='bottled')||(type=='canned'&&l.unit!='can')||(type=='wine_spirits'&&l.unit!='bottle')||(type=='bottled'&&!['bottle','crate'].contains(l.unit))) throw Exception('Invalid selling unit for ${pr['name']}.');
         final bottles=(l.qty*factor).round(); final stock=pr['stock_bottles'] as int;
         if(stock<bottles) throw Exception('Insufficient stock for ${pr['name']}. Available: $stock bottles.');
         await txn.update('products',{'stock_bottles':stock-bottles},where:'id=?',whereArgs:[l.productId]);
@@ -349,7 +351,7 @@ class StoreDb {
       final saleId=await txn.insert('sales',{'ref':'FUL-'+ref,'customer_id':booking['customer_id'],'subtotal':total,'discount':0,'total':total,'paid':deposit,'balance':total-deposit,'status':deposit>=total?'paid':'completed','created_at':stamp(),'notes':'Fulfilled booking '+ref});
       for(final item in items){
         final product=(await txn.query('products',where:'id=?',whereArgs:[item['product_id']])).first;
-        final unit=item['unit'];final factor=unit=='crate'?(product['bottles_per_pack'] as int)*(product['packs_per_crate'] as int):unit=='pack'?(product['bottles_per_pack'] as int):1;
+        final unit=item['unit'];final factor=unit=='crate'?(product['units_per_crate'] as num).toInt():unit=='pack'?(product['units_per_pack'] as num).toInt():1;
         final bottles=((item['qty'] as num)*factor).round();final stock=product['stock_bottles'] as int;
         if(stock<bottles)throw Exception('Insufficient stock to fulfil '+product['name'].toString()+'.');
         final line=(item['qty'] as num).toDouble()*(item['unit_price'] as num).toDouble();
