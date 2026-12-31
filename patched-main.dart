@@ -245,6 +245,11 @@ class StoreDb {
         await txn.update('products',{'stock_bottles':stock-bottles},where:'id=?',whereArgs:[l.productId]);
         await txn.insert('sale_items',{'sale_id':saleId,'product_id':l.productId,'qty':l.qty,'unit':l.unit,'unit_price':l.price,'line_total':l.qty*l.price,'cost_total':l.qty*(pr['cost_price'] as num).toDouble()*factor});
         await txn.insert('stock_movements',{'product_id':l.productId,'qty_bottles':-bottles,'kind':'sale','reference':ref,'created_at':stamp()});
+        if(type=='bottled'&&l.unit=='crate'&&customerId!=null){
+          final crateType='${pr['name']} (${(pr['units_per_crate'] as num).toInt()} bottles/crate)';
+          await txn.insert('crate_ledger',{'customer_id':customerId,'crate_type':crateType,'qty':l.qty.round(),'kind':'issued','value':0,'created_at':stamp(),'note':'Sale $ref · customer collection'});
+          await txn.insert('activity',{'action':'Crates issued on sale','details':'$ref · ${l.qty.round()} × $crateType','created_at':stamp()});
+        }
       }
       if(paid>0) await txn.insert('payments',{'sale_id':saleId,'customer_id':customerId,'amount':paid,'method':method,'reference':'PAY-${DateTime.now().microsecondsSinceEpoch}','created_at':stamp()});
     });
@@ -358,6 +363,12 @@ class StoreDb {
         await txn.update('products',{'stock_bottles':stock-bottles},where:'id=?',whereArgs:[item['product_id']]);
         await txn.insert('sale_items',{'sale_id':saleId,'product_id':item['product_id'],'qty':item['qty'],'unit':unit,'unit_price':item['unit_price'],'line_total':line,'cost_total':(item['qty'] as num).toDouble()*(product['cost_price'] as num).toDouble()*factor});
         await txn.insert('stock_movements',{'product_id':item['product_id'],'qty_bottles':-bottles,'kind':'booking_fulfilment','reference':ref,'created_at':stamp()});
+        if(product['product_type']=='bottled'&&unit=='crate'&&booking['customer_id']!=null){
+          final crateType='${product['name']} (${(product['units_per_crate'] as num).toInt()} bottles/crate)';
+          final crateQty=(item['qty'] as num).round();
+          await txn.insert('crate_ledger',{'customer_id':booking['customer_id'],'crate_type':crateType,'qty':crateQty,'kind':'issued','value':0,'created_at':stamp(),'note':'Booking fulfilment $ref · customer collection'});
+          await txn.insert('activity',{'action':'Crates issued on booking collection','details':'$ref · $crateQty × $crateType','created_at':stamp()});
+        }
       }
       if(deposit>0)await txn.insert('payments',{'sale_id':saleId,'customer_id':booking['customer_id'],'amount':deposit,'method':'Deposit','reference':'DEP-'+DateTime.now().microsecondsSinceEpoch.toString(),'created_at':stamp(),'note':'Booking deposit'});
       await txn.update('bookings',{'status':'Collected'},where:'id=?',whereArgs:[bookingId]);
@@ -837,6 +848,21 @@ Future<void> showSaleReceipt(int saleId) async {
 }
 class CratesPage extends StatefulWidget {const CratesPage({super.key});@override State<CratesPage> createState()=>_CratesPageState();}
 class _CratesPageState extends State<CratesPage> {
+ Future<void> returnOutstanding(BuildContext c,Map<String,Object?> row) async {
+  final qty=TextEditingController(text:'1');
+  await showDialog(context:c,builder:(ctx)=>AlertDialog(title:const Text('Return empty crates'),content:Column(mainAxisSize:MainAxisSize.min,crossAxisAlignment:CrossAxisAlignment.start,children:[
+   Text('${row['customer_name']} · ${row['crate_type']}'),
+   Text('Outstanding: ${row['balance']} crates'),
+   TextField(controller:qty,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Empty crates returned now'))
+  ]),actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('Cancel')),FilledButton(onPressed:()async{try{
+   final count=int.parse(qty.text);
+   if(count<=0)throw Exception('Enter a positive crate quantity.');
+   await StoreDb.instance.addCrate(customerId:row['customer_id'] as int,type:row['crate_type'].toString(),qty:count,kind:'returned',note:'Customer returned empty crates');
+   if(ctx.mounted)Navigator.pop(ctx);
+   if(mounted)setState((){});
+  }catch(e){if(ctx.mounted)ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content:Text(e.toString())));}},child:const Text('Record return'))]));
+  qty.dispose();
+ }
  Future<void> addMovement(BuildContext c) async {
   final customers=await StoreDb.instance.rows('customers');if(!c.mounted)return;if(customers.isEmpty){ScaffoldMessenger.of(c).showSnackBar(const SnackBar(content:Text('Add a customer first.')));return;}
   int customerId=customers.first['id'] as int;String kind='issued';final type=TextEditingController(),qty=TextEditingController(text:'1'),value=TextEditingController(text:'0'),note=TextEditingController();
@@ -852,7 +878,7 @@ class _CratesPageState extends State<CratesPage> {
  }
  @override Widget build(BuildContext c)=>PageShell(title:'Crate management',action:IconButton.filled(onPressed:()=>addMovement(c),icon:const Icon(Icons.add)),child:ListView(children:[
   const Padding(padding:EdgeInsets.symmetric(vertical:8),child:Text('Physical crate balances',style:TextStyle(fontWeight:FontWeight.bold))),
-  SizedBox(height:180,child:FutureBuilder<List<Map<String,Object?>>>(future:StoreDb.instance.crateBalances(),builder:(ctx,s){if(s.connectionState!=ConnectionState.done)return const Center(child:CircularProgressIndicator());final rows=s.data??[];if(rows.isEmpty)return empty('No outstanding crates.');return ListView(children:rows.map((r)=>Card(child:ListTile(title:Text(r['customer_name'].toString()),subtitle:Text(r['crate_type'].toString()),trailing:Text(r['balance'].toString()+' owed')))).toList());})),
+  SizedBox(height:180,child:FutureBuilder<List<Map<String,Object?>>>(future:StoreDb.instance.crateBalances(),builder:(ctx,s){if(s.connectionState!=ConnectionState.done)return const Center(child:CircularProgressIndicator());final rows=s.data??[];if(rows.isEmpty)return empty('No outstanding crates.');return ListView(children:rows.map((r)=>Card(child:ListTile(title:Text(r['customer_name'].toString()),subtitle:Text(r['crate_type'].toString()),trailing:Row(mainAxisSize:MainAxisSize.min,children:[Text(r['balance'].toString()+' owed'),IconButton(tooltip:'Record empty-crate return',onPressed:()=>returnOutstanding(ctx,r),icon:const Icon(Icons.keyboard_return))])))).toList());})),
   const Divider(),const Padding(padding:EdgeInsets.symmetric(vertical:8),child:Text('Monetary crate charges (separate from physical crates)',style:TextStyle(fontWeight:FontWeight.bold))),
   FutureBuilder<List<Map<String,Object?>>>(future:StoreDb.instance.crateCharges(),builder:(ctx,s){if(s.connectionState!=ConnectionState.done)return const LinearProgressIndicator();final rows=s.data??[];return Column(children:rows.map((r)=>ListTile(title:Text(r['customer_name'].toString()),subtitle:Text(r['crate_type'].toString()),trailing:Text(money.format(r['amount'])))).toList());})
  ]));
