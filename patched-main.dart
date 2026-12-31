@@ -61,9 +61,9 @@ class StoreDb {
     final root = await getApplicationDocumentsDirectory();
     final dir = Directory(p.join(root.path, 'CHESSE Drink Store Manager'));
     await dir.create(recursive: true);
-    _db = await openDatabase(p.join(dir.path, 'chesse_drink_store.db'), version: 5, onCreate: (db, v) async {
+    _db = await openDatabase(p.join(dir.path, 'chesse_drink_store.db'), version: 6, onCreate: (db, v) async {
       await db.execute('''CREATE TABLE customers(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,phone TEXT,address TEXT,category TEXT,notes TEXT,created_at TEXT NOT NULL)''');
-      await db.execute('''CREATE TABLE products(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,brand TEXT,category TEXT,unit TEXT NOT NULL DEFAULT 'crate',bottles_per_pack INTEGER NOT NULL DEFAULT 1,packs_per_crate INTEGER NOT NULL DEFAULT 1,stock_bottles INTEGER NOT NULL DEFAULT 0,cost_price REAL NOT NULL DEFAULT 0,sell_price REAL NOT NULL DEFAULT 0,crate_price REAL NOT NULL DEFAULT 0,low_stock INTEGER NOT NULL DEFAULT 0,archived INTEGER NOT NULL DEFAULT 0)''');
+      await db.execute('''CREATE TABLE products(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,brand TEXT,category TEXT,unit TEXT NOT NULL DEFAULT 'crate',product_type TEXT NOT NULL DEFAULT 'bottled',stock_unit TEXT NOT NULL DEFAULT 'bottle',packaging_type TEXT NOT NULL DEFAULT 'crate',units_per_pack INTEGER NOT NULL DEFAULT 1,units_per_crate INTEGER NOT NULL DEFAULT 1,bottles_per_pack INTEGER NOT NULL DEFAULT 1,packs_per_crate INTEGER NOT NULL DEFAULT 1,stock_bottles INTEGER NOT NULL DEFAULT 0,cost_price REAL NOT NULL DEFAULT 0,sell_price REAL NOT NULL DEFAULT 0,crate_price REAL NOT NULL DEFAULT 0,low_stock INTEGER NOT NULL DEFAULT 0,archived INTEGER NOT NULL DEFAULT 0)''');
       await db.execute('''CREATE TABLE sales(id INTEGER PRIMARY KEY AUTOINCREMENT,ref TEXT UNIQUE NOT NULL,customer_id INTEGER,subtotal REAL NOT NULL DEFAULT 0,discount REAL NOT NULL DEFAULT 0,total REAL NOT NULL,paid REAL NOT NULL,balance REAL NOT NULL,status TEXT NOT NULL,created_at TEXT NOT NULL,notes TEXT)''');
       await db.execute('''CREATE TABLE sale_items(id INTEGER PRIMARY KEY AUTOINCREMENT,sale_id INTEGER NOT NULL,product_id INTEGER NOT NULL,qty REAL NOT NULL,unit TEXT NOT NULL,unit_price REAL NOT NULL,line_total REAL NOT NULL,cost_total REAL NOT NULL)''');
       await db.execute('''CREATE TABLE payments(id INTEGER PRIMARY KEY AUTOINCREMENT,sale_id INTEGER NOT NULL,customer_id INTEGER,amount REAL NOT NULL,method TEXT NOT NULL,reference TEXT UNIQUE NOT NULL,created_at TEXT NOT NULL,note TEXT)''');
@@ -104,7 +104,32 @@ class StoreDb {
         await db.execute("INSERT INTO purchase_payments(purchase_id,amount,method,reference,created_at,note) SELECT id,paid,'Purchase','PP-MIG-'||id,created_at,note FROM purchases WHERE paid>0 AND id NOT IN (SELECT purchase_id FROM purchase_payments)");
       }
       if(oldVersion<5){await db.execute('''CREATE TABLE IF NOT EXISTS booking_refunds(id INTEGER PRIMARY KEY AUTOINCREMENT,booking_id INTEGER NOT NULL,amount REAL NOT NULL,reason TEXT NOT NULL,created_at TEXT NOT NULL,reference TEXT UNIQUE NOT NULL)''');}
+      if(oldVersion<6){
+        await db.execute("ALTER TABLE products ADD COLUMN product_type TEXT NOT NULL DEFAULT 'bottled'");
+        await db.execute("ALTER TABLE products ADD COLUMN stock_unit TEXT NOT NULL DEFAULT 'bottle'");
+        await db.execute("ALTER TABLE products ADD COLUMN packaging_type TEXT NOT NULL DEFAULT 'crate'");
+        await db.execute("ALTER TABLE products ADD COLUMN units_per_pack INTEGER NOT NULL DEFAULT 1");
+        await db.execute("ALTER TABLE products ADD COLUMN units_per_crate INTEGER NOT NULL DEFAULT 1");
+        await db.execute("UPDATE products SET product_type=CASE WHEN lower(COALESCE(category,'')) LIKE '%wine%' OR lower(COALESCE(category,'')) LIKE '%spirit%' THEN 'wine_spirits' WHEN lower(COALESCE(category,'')) LIKE '%can%' THEN 'canned' ELSE 'bottled' END");
+        await db.execute("UPDATE products SET stock_unit=CASE WHEN product_type='bottled' THEN 'bottle' ELSE 'unit' END");
+        await db.execute("UPDATE products SET packaging_type=CASE WHEN product_type='bottled' THEN 'crate' WHEN product_type='canned' THEN 'can' ELSE 'bottle' END");
+        await db.execute("UPDATE products SET units_per_pack=MAX(1,bottles_per_pack),units_per_crate=MAX(1,bottles_per_pack*packs_per_crate)");
+      }
     });
+    await seedStarterCatalogue();
+  }
+  Future<void> seedStarterCatalogue() async {
+    final existing=await db.rawQuery('SELECT COUNT(*) n FROM products');
+    if(((existing.first['n'] as num?)??0)>0)return;
+    final bottled=<String>['Guinness Stout Small','Guinness Stout Medium','Legend Big','Legend Medium','Hennessy Big','Hennessy Medium','Desperados','Champ Malt','Beta Malt','Amstel Malt','Origin','Star','Life','Hero','Coca-Cola','Sprite','Fanta','Pepsi','7Up','Maltina','Climax Energy','Predator Energy'];
+    final canned=<String>['Guinness Stout Can','Hennessy Can','High Malt Can','Beta Malt Can','Dubic Malt Can','Amstel Malt Can','Coca-Cola Can','Sprite Can','Fanta Can','Pepsi Can','Monster Energy Can'];
+    final wine=<String>['Dry Gin','Noz','Red Wine','White Wine','Sparkling Wine','Vodka','Brandy','Whisky','Rum','Tequila'];
+    await db.transaction((txn) async {
+      for(final name in bottled){await txn.insert('products',{'name':name,'brand':null,'category':'Bottled drinks','unit':'crate','product_type':'bottled','stock_unit':'bottle','packaging_type':'crate','units_per_pack':1,'units_per_crate':24,'bottles_per_pack':1,'packs_per_crate':24,'stock_bottles':0,'cost_price':0,'sell_price':0,'crate_price':0,'low_stock':0,'archived':0});}
+      for(final name in canned){await txn.insert('products',{'name':name,'brand':null,'category':'Canned drinks','unit':'can','product_type':'canned','stock_unit':'can','packaging_type':'can','units_per_pack':1,'units_per_crate':1,'bottles_per_pack':1,'packs_per_crate':1,'stock_bottles':0,'cost_price':0,'sell_price':0,'crate_price':0,'low_stock':0,'archived':0});}
+      for(final name in wine){await txn.insert('products',{'name':name,'brand':null,'category':'Wine and spirits','unit':'bottle','product_type':'wine_spirits','stock_unit':'bottle','packaging_type':'bottle','units_per_pack':1,'units_per_crate':1,'bottles_per_pack':1,'packs_per_crate':1,'stock_bottles':0,'cost_price':0,'sell_price':0,'crate_price':0,'low_stock':0,'archived':0});}
+    });
+    await log('Starter catalogue created','22 bottled, 11 canned and 10 wine/spirit SKUs');
   }
   Database get db => _db!;
   Future<List<Map<String,Object?>>> rows(String table,{String? where,List<Object?>? args,String order='id DESC'}) => db.query(table,where:where,whereArgs:args,orderBy:order);
