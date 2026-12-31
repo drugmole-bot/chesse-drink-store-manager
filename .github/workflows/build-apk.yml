@@ -47,12 +47,10 @@ jobs:
         working-directory: app/chesse_drink_store_manager
         run: |
           flutter create --platforms=android --org com.chesse.drinkstore .
-          # Resolve the image/archive API mismatch seen in the first release build.
           cat > pubspec_overrides.yaml <<'EOF'
           dependency_overrides:
             archive: ^4.4.0
           EOF
-          # Apply the CHESSE drinks-crate launcher icon to all Android densities.
           cp ../../drink_crate_icon.svg ./drink_crate_icon.svg
           sudo apt-get update -qq
           sudo apt-get install -y -qq librsvg2-bin
@@ -95,19 +93,20 @@ jobs:
       - name: Static analysis
         working-directory: app/chesse_drink_store_manager
         run: flutter analyze --no-fatal-infos --no-fatal-warnings
-      - name: Build Android ARM64 release APK
+      - name: Build universal Android release APK
         working-directory: app/chesse_drink_store_manager
-        run: flutter build apk --release --target-platform android-arm64
+        run: flutter build apk --release
       - name: Verify APK
         working-directory: app/chesse_drink_store_manager
         run: |
           test -s build/app/outputs/flutter-apk/app-release.apk
           sha256sum build/app/outputs/flutter-apk/app-release.apk
           ls -lh build/app/outputs/flutter-apk/app-release.apk
-      - name: Upload APK artifact
+          unzip -t build/app/outputs/flutter-apk/app-release.apk >/dev/null
+      - name: Upload universal APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: CHESSE-Drink-Store-Manager-Preview-ARM64
+          name: CHESSE-Drink-Store-Manager-Universal-Preview
           path: app/chesse_drink_store_manager/build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
           retention-days: 30
