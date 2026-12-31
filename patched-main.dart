@@ -300,6 +300,36 @@ class StoreDb {
     return file.path;
   }
   Future<List<Map<String,Object?>>> customerStatement(int customerId) async => db.rawQuery("SELECT s.id,s.ref,s.total,s.paid,s.balance,s.status,s.created_at,'Sale' kind FROM sales s WHERE s.customer_id=? UNION ALL SELECT b.id,b.ref,b.total,(b.deposit-COALESCE((SELECT SUM(br.amount) FROM booking_refunds br WHERE br.booking_id=b.id),0)) paid,(b.total-b.deposit+COALESCE((SELECT SUM(br.amount) FROM booking_refunds br WHERE br.booking_id=b.id),0)) balance,b.status,b.created_at,'Booking' kind FROM bookings b WHERE b.customer_id=? AND b.status NOT IN ('Fulfilled','Collected') ORDER BY created_at DESC",[customerId,customerId]);
+  Future<Map<String,double>> customerAccountSummary(int customerId) async {
+    final payments=await paymentHistory(customerId);
+    final received=payments.fold<double>(0,(sum,row)=>sum+(row['amount'] as num).toDouble());
+    final debtRows=await db.rawQuery("SELECT COALESCE(SUM(balance),0) amount FROM sales WHERE customer_id=? AND status!='reversed'",[customerId]);
+    final crateRows=await db.rawQuery("SELECT COALESCE(SUM(CASE WHEN lower(kind) IN ('issued','owed') THEN qty WHEN lower(kind) IN ('returned','settled') THEN -qty ELSE 0 END),0) amount FROM crate_ledger WHERE customer_id=? AND lower(kind) NOT IN ('charge','charge_payment')",[customerId]);
+    final purchaseRows=await db.rawQuery("SELECT COALESCE(SUM(s.total),0) total FROM sales s WHERE s.customer_id=? AND s.status!='reversed'",[customerId]);
+    final refundRows=await db.rawQuery("SELECT COALESCE(SUM(r.amount),0) amount FROM refunds r JOIN sales s ON s.id=r.sale_id WHERE s.customer_id=? AND s.status!='reversed'",[customerId]);
+    return {'payments':received,'debt':(debtRows.first['amount'] as num).toDouble(),'crates':(crateRows.first['amount'] as num).toDouble(),'purchases':((purchaseRows.first['total'] as num).toDouble()-(refundRows.first['amount'] as num).toDouble()).clamp(0.0,double.infinity)};
+  }
+  Future<List<Map<String,Object?>>> customerActivity(int customerId) async => db.rawQuery("""
+    SELECT * FROM (
+      SELECT s.created_at created_at,'Collection' event,'Collected '||i.qty||' '||i.unit||' of '||p.name details,s.ref reference,i.line_total amount,s.status status
+      FROM sale_items i JOIN sales s ON s.id=i.sale_id JOIN products p ON p.id=i.product_id WHERE s.customer_id=? AND s.status!='reversed'
+      UNION ALL
+      SELECT p.created_at,'Payment',p.method||' payment received',p.reference,p.amount,'Received'
+      FROM payments p WHERE p.customer_id=?
+      UNION ALL
+      SELECT b.created_at,'Booking','Booked order '||b.ref,b.ref,b.total,b.status
+      FROM bookings b WHERE b.customer_id=?
+      UNION ALL
+      SELECT l.created_at,'Crate',lower(l.kind)||' '||l.qty||' empty '||l.crate_type||' crate(s)','CRATE-'||l.id,l.qty,l.kind
+      FROM crate_ledger l WHERE l.customer_id=? AND lower(l.kind) IN ('issued','owed','returned','settled')
+      UNION ALL
+      SELECT r.created_at,'Refund','Refund issued: '||r.reason,'REF-'||r.id,-r.amount,'Refund'
+      FROM refunds r JOIN sales s ON s.id=r.sale_id WHERE s.customer_id=?
+      UNION ALL
+      SELECT br.created_at,'Refund','Booking refund: '||br.reason,'BREF-'||br.id,-br.amount,'Refund'
+      FROM booking_refunds br JOIN bookings b ON b.id=br.booking_id WHERE b.customer_id=?
+    ) ORDER BY created_at DESC
+  """,[customerId,customerId,customerId,customerId,customerId,customerId]);
   Future<void> fulfillBooking(int bookingId) async {
     await db.transaction((txn) async {
       final booking=(await txn.query('bookings',where:'id=?',whereArgs:[bookingId],limit:1)).first;
@@ -583,6 +613,25 @@ class _CustomerProfilePageState extends State<CustomerProfilePage>{
   final id=customer['id'] as int;
   return Scaffold(appBar:AppBar(title:Text(customer['name'].toString()),actions:[IconButton(onPressed:()async{try{final path=await StoreDb.instance.exportCustomerStatementPdf(id);await Share.shareXFiles([XFile(path)],text:'Customer statement · ${customer['name']}');}catch(e){if(c.mounted)ScaffoldMessenger.of(c).showSnackBar(SnackBar(content:Text(e.toString())));}},icon:const Icon(Icons.picture_as_pdf),tooltip:'Export customer statement'),IconButton(onPressed:edit,icon:const Icon(Icons.edit),tooltip:'Edit customer')]),body:ListView(padding:const EdgeInsets.all(16),children:[
    Card(child:ListTile(title:Text(customer['name'].toString()),subtitle:Text((customer['phone']??'').toString()+' · '+(customer['address']??'').toString()))),
+   FutureBuilder<Map<String,double>>(future:StoreDb.instance.customerAccountSummary(id),builder:(ctx,s){
+    if(s.connectionState!=ConnectionState.done)return const LinearProgressIndicator();
+    if(s.hasError)return Text('Account summary error: ${s.error}');
+    final a=s.data??{};
+    Widget metric(String label,String value,IconData icon)=>Card(child:Padding(padding:const EdgeInsets.all(13),child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[Icon(icon,color:blue),const SizedBox(height:8),Text(value,style:const TextStyle(fontWeight:FontWeight.w800,fontSize:17)),Text(label,style:const TextStyle(fontSize:12,color:Colors.grey))])));
+    return GridView.count(shrinkWrap:true,physics:const NeverScrollableScrollPhysics(),crossAxisCount:2,childAspectRatio:1.6,mainAxisSpacing:8,crossAxisSpacing:8,children:[
+     metric('Payments made',money.format(a['payments']??0),Icons.payments),
+     metric('Outstanding debt',money.format(a['debt']??0),Icons.account_balance_wallet),
+     metric('Outstanding crates',(a['crates']??0).toInt().toString()+' crates',Icons.inventory_2),
+     metric('Total purchases',money.format(a['purchases']??0),Icons.shopping_bag)
+    ]);
+   }),
+   const Padding(padding:EdgeInsets.only(top:14,bottom:8),child:Text('Account activity · newest first',style:TextStyle(fontWeight:FontWeight.bold,fontSize:17))),
+   FutureBuilder<List<Map<String,Object?>>>(future:StoreDb.instance.customerActivity(id),builder:(ctx,s){
+    if(s.connectionState!=ConnectionState.done)return const LinearProgressIndicator();
+    if(s.hasError)return Text('Activity error: ${s.error}');
+    final rows=s.data??[];if(rows.isEmpty)return const Text('No account activity yet.');
+    return Column(children:rows.map((r)=>Card(child:ListTile(leading:Icon(r['event']=='Collection'?Icons.shopping_bag:r['event']=='Payment'?Icons.payments:r['event']=='Crate'?Icons.inventory_2:r['event']=='Refund'?Icons.undo:Icons.event),title:Text(r['details'].toString()),subtitle:Text('${r['created_at']} · ${r['reference']} · ${r['status']}'),trailing:r['event']=='Collection'||r['event']=='Booking'?Text(money.format(r['amount'])):null))).toList());
+   }),
    FutureBuilder<List<Map<String,Object?>>>(future:StoreDb.instance.customerStatement(id),builder:(ctx,s){
     if(s.connectionState!=ConnectionState.done)return const LinearProgressIndicator();
     final rows=s.data??[];
