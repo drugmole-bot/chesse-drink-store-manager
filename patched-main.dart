@@ -119,17 +119,25 @@ class StoreDb {
     await seedStarterCatalogue();
   }
   Future<void> seedStarterCatalogue() async {
-    final existing=await db.rawQuery('SELECT COUNT(*) n FROM products');
-    if(((existing.first['n'] as num?)??0)>0)return;
     final bottled=<String>['Guinness Stout Small','Guinness Stout Medium','Legend Big','Legend Medium','Hennessy Big','Hennessy Medium','Desperados','Champ Malt','Beta Malt','Amstel Malt','Origin','Star','Life','Hero','Coca-Cola','Sprite','Fanta','Pepsi','7Up','Maltina','Climax Energy','Predator Energy'];
     final canned=<String>['Guinness Stout Can','Hennessy Can','High Malt Can','Beta Malt Can','Dubic Malt Can','Amstel Malt Can','Coca-Cola Can','Sprite Can','Fanta Can','Pepsi Can','Monster Energy Can'];
     final wine=<String>['Dry Gin','Noz','Red Wine','White Wine','Sparkling Wine','Vodka','Brandy','Whisky','Rum','Tequila'];
+    var added=0;
     await db.transaction((txn) async {
-      for(final name in bottled){await txn.insert('products',{'name':name,'brand':null,'category':'Bottled drinks','unit':'crate','product_type':'bottled','stock_unit':'bottle','packaging_type':'crate','units_per_pack':1,'units_per_crate':24,'bottles_per_pack':1,'packs_per_crate':24,'stock_bottles':0,'cost_price':0,'sell_price':0,'crate_price':0,'low_stock':0,'archived':0});}
-      for(final name in canned){await txn.insert('products',{'name':name,'brand':null,'category':'Canned drinks','unit':'can','product_type':'canned','stock_unit':'can','packaging_type':'can','units_per_pack':1,'units_per_crate':1,'bottles_per_pack':1,'packs_per_crate':1,'stock_bottles':0,'cost_price':0,'sell_price':0,'crate_price':0,'low_stock':0,'archived':0});}
-      for(final name in wine){await txn.insert('products',{'name':name,'brand':null,'category':'Wine and spirits','unit':'bottle','product_type':'wine_spirits','stock_unit':'bottle','packaging_type':'bottle','units_per_pack':1,'units_per_crate':1,'bottles_per_pack':1,'packs_per_crate':1,'stock_bottles':0,'cost_price':0,'sell_price':0,'crate_price':0,'low_stock':0,'archived':0});}
+      Future<void> seed(List<String> names,String type,String category,String unit,String packaging) async {
+        for(final name in names) {
+          final found=await txn.rawQuery('SELECT id FROM products WHERE lower(name)=lower(?) LIMIT 1',[name]);
+          if(found.isNotEmpty) continue;
+          final bottledType=type=='bottled';
+          await txn.insert('products',{'name':name,'brand':null,'category':category,'unit':unit,'product_type':type,'stock_unit':bottledType?'bottle':unit,'packaging_type':packaging,'units_per_pack':1,'units_per_crate':bottledType?24:1,'bottles_per_pack':1,'packs_per_crate':bottledType?24:1,'stock_bottles':0,'cost_price':0,'sell_price':0,'crate_price':0,'low_stock':0,'archived':0});
+          added++;
+        }
+      }
+      await seed(bottled,'bottled','Bottled drinks','crate','crate');
+      await seed(canned,'canned','Canned drinks','can','can');
+      await seed(wine,'wine_spirits','Wine and spirits','bottle','bottle');
     });
-    await log('Starter catalogue created','22 bottled, 11 canned and 10 wine/spirit SKUs');
+    if(added>0) await log('Starter catalogue updated','$added missing starter SKUs added; existing products and stock preserved');
   }
   Database get db => _db!;
   Future<List<Map<String,Object?>>> rows(String table,{String? where,List<Object?>? args,String order='id DESC'}) => db.query(table,where:where,whereArgs:args,orderBy:order);
@@ -702,14 +710,17 @@ class _InventoryPageState extends State<InventoryPage> {
   qty.dispose();cost.dispose();paid.dispose();reason.dispose();expiry.dispose();note.dispose();
  }
  Future<void> move(Map<String,Object?> product,bool receive) async {
-  await showForm(context,receive?'Receive stock':'Adjust stock',[const FormFieldSpec('qty','Bottle quantity',number:true),const FormFieldSpec('note','Note',required:false)],(v)async{
-   final qty=int.parse(v['qty']!);if(qty<=0)throw Exception('Quantity must be positive.');
+  final isBottled=product['product_type']=='bottled';
+  final factor=isBottled?(product['units_per_crate'] as num).toInt():1;
+  await showForm(context,receive?'Receive stock':'Adjust stock',[FormFieldSpec('qty',isBottled?'Crate quantity':'Individual unit quantity',number:true),const FormFieldSpec('note','Note',required:false)],(v)async{
+   final entered=int.parse(v['qty']!);if(entered<=0)throw Exception('Quantity must be positive.');
+   final qty=entered*factor;
    await StoreDb.instance.db.transaction((txn)async{
     final row=(await txn.query('products',where:'id=?',whereArgs:[product['id']])).first;
     final old=row['stock_bottles'] as int;final next=receive?old+qty:old-qty;
     if(next<0)throw Exception('Stock cannot become negative.');
     await txn.update('products',{'stock_bottles':next},where:'id=?',whereArgs:[product['id']]);
-    await txn.insert('stock_movements',{'product_id':product['id'],'qty_bottles':receive?qty:-qty,'kind':receive?'purchase':'adjustment','created_at':stamp(),'note':v['note']});
+    await txn.insert('stock_movements',{'product_id':product['id'],'qty_bottles':receive?qty:-qty,'kind':receive?'purchase':'adjustment','created_at':stamp(),'note':(v['note']??'')+' · entered '+entered.toString()+(isBottled?' crates':' units')});
    });
    if(mounted)setState((){});
   });
