@@ -237,6 +237,41 @@ class StoreDb {
     });
   }
   Future<List<Map<String,Object?>>> crateBalances() async => db.rawQuery("SELECT c.id customer_id,c.name customer_name,l.crate_type,SUM(CASE WHEN lower(l.kind) IN ('issued','owed') THEN l.qty WHEN lower(l.kind) IN ('returned','settled') THEN -l.qty ELSE 0 END) balance,MAX(l.created_at) updated_at FROM crate_ledger l LEFT JOIN customers c ON c.id=l.customer_id GROUP BY l.customer_id,lower(l.crate_type) HAVING balance>0 ORDER BY c.name,l.crate_type");
+  Future<String> exportCustomerStatementPdf(int customerId) async {
+    final customerRows=await db.query('customers',where:'id=?',whereArgs:[customerId],limit:1);
+    if(customerRows.isEmpty) throw Exception('Customer not found.');
+    final customer=customerRows.first;
+    final statements=await customerStatement(customerId);
+    final payments=await paymentHistory(customerId);
+    final settings=await rows('settings',order:'key ASC');
+    final store={for(final x in settings)x['key'].toString():x['value'].toString()};
+    final doc=pw.Document();
+    doc.addPage(pw.MultiPage(build:(ctx)=>[
+      pw.Text(store['business_name']??'CHESSE Drink Store',style:pw.TextStyle(fontSize:20,fontWeight:pw.FontWeight.bold)),
+      if((store['business_address']??'').isNotEmpty)pw.Text(store['business_address']!),
+      if((store['business_phone']??'').isNotEmpty)pw.Text('Tel: ${store['business_phone']}'),
+      pw.SizedBox(height:12),
+      pw.Text('CUSTOMER STATEMENT',style:pw.TextStyle(fontSize:16,fontWeight:pw.FontWeight.bold)),
+      pw.Text('Customer: ${customer['name']}'),
+      if((customer['phone']??'').toString().isNotEmpty)pw.Text('Phone: ${customer['phone']}'),
+      if((customer['address']??'').toString().isNotEmpty)pw.Text('Address: ${customer['address']}'),
+      pw.SizedBox(height:12),
+      pw.Text('Sales and bookings',style:pw.TextStyle(fontWeight:pw.FontWeight.bold)),
+      pw.Table.fromTextArray(headers:['Type / Ref','Date','Total','Paid','Balance','Status'],data:statements.map((x)=>['${x['kind']} ${x['ref']}','${x['created_at']}',money.format(x['total']),money.format(x['paid']),money.format(x['balance']),'${x['status']}']).toList()),
+      pw.SizedBox(height:12),
+      pw.Text('Payment history',style:pw.TextStyle(fontWeight:pw.FontWeight.bold)),
+      pw.Table.fromTextArray(headers:['Date','Reference','Type','Method','Amount'],data:payments.map((x)=>['${x['created_at']}','${x['reference']}','${x['source']}','${x['method']}',money.format(x['amount'])]).toList()),
+      pw.SizedBox(height:12),
+      pw.Text('Generated: ${stamp()}',style:const pw.TextStyle(fontSize:9)),
+    ]));
+    final root=await getApplicationDocumentsDirectory();
+    final dir=Directory(p.join(root.path,'CHESSE Drink Store Manager','Customer Reports'));
+    await dir.create(recursive:true);
+    final safe=customer['name'].toString().replaceAll(RegExp(r'[^A-Za-z0-9_-]+'),'_');
+    final file=File(p.join(dir.path,'statement_${safe}_${DateTime.now().millisecondsSinceEpoch}.pdf'));
+    await file.writeAsBytes(await doc.save(),flush:true);
+    return file.path;
+  }
   Future<List<Map<String,Object?>>> customerStatement(int customerId) async => db.rawQuery("SELECT s.id,s.ref,s.total,s.paid,s.balance,s.status,s.created_at,'Sale' kind FROM sales s WHERE s.customer_id=? UNION ALL SELECT b.id,b.ref,b.total,b.deposit paid,b.total-b.deposit balance,b.status,b.created_at,'Booking' kind FROM bookings b WHERE b.customer_id=? AND b.status NOT IN ('Fulfilled','Collected') ORDER BY created_at DESC",[customerId,customerId]);
   Future<void> fulfillBooking(int bookingId) async {
     await db.transaction((txn) async {
@@ -506,7 +541,7 @@ class _CustomerProfilePageState extends State<CustomerProfilePage>{
  Future<void> edit() async {await showForm(context,'Edit customer',[FormFieldSpec('name','Customer name',initial:customer['name']?.toString()??''),FormFieldSpec('phone','Phone',required:false,initial:customer['phone']?.toString()??''),FormFieldSpec('address','Address',required:false,initial:customer['address']?.toString()??''),FormFieldSpec('category','Category',required:false,initial:customer['category']?.toString()??''),FormFieldSpec('notes','Notes',required:false,initial:customer['notes']?.toString()??'')],(v)async{await StoreDb.instance.updateCustomer(customer['id'] as int,v);if(mounted)setState(()=>customer={...customer,...v});});}
  @override Widget build(BuildContext c) {
   final id=customer['id'] as int;
-  return Scaffold(appBar:AppBar(title:Text(customer['name'].toString()),actions:[IconButton(onPressed:edit,icon:const Icon(Icons.edit),tooltip:'Edit customer')]),body:ListView(padding:const EdgeInsets.all(16),children:[
+  return Scaffold(appBar:AppBar(title:Text(customer['name'].toString()),actions:[IconButton(onPressed:()async{try{final path=await StoreDb.instance.exportCustomerStatementPdf(id);await Share.shareXFiles([XFile(path)],text:'Customer statement · ${customer['name']}');}catch(e){if(c.mounted)ScaffoldMessenger.of(c).showSnackBar(SnackBar(content:Text(e.toString())));}},icon:const Icon(Icons.picture_as_pdf),tooltip:'Export customer statement'),IconButton(onPressed:edit,icon:const Icon(Icons.edit),tooltip:'Edit customer')]),body:ListView(padding:const EdgeInsets.all(16),children:[
    Card(child:ListTile(title:Text(customer['name'].toString()),subtitle:Text((customer['phone']??'').toString()+' · '+(customer['address']??'').toString()))),
    FutureBuilder<List<Map<String,Object?>>>(future:StoreDb.instance.customerStatement(id),builder:(ctx,s){
     if(s.connectionState!=ConnectionState.done)return const LinearProgressIndicator();
